@@ -10,6 +10,7 @@ members = [
     "packages/blitz-vibey-script",
     "packages/blitz-shell",
     "packages/blitz-vibey-cdp-server",
+    "packages/blitz-tui",
     "packages/blitz",
     "packages/stylo_taffy",
     "packages/dioxus-native",
@@ -51,6 +52,7 @@ blitz-paint = { version = "=0.3.0-beta.6", path = "./packages/blitz-paint", defa
 blitz-vibey-script = { version = "=0.3.0-beta.6", path = "./packages/blitz-vibey-script", default-features = false }
 blitz-shell = { version = "=0.3.0-beta.6", path = "./packages/blitz-shell", default-features = false }
 blitz-vibey-cdp-server = { version = "=0.3.0-beta.6", path = "./packages/blitz-vibey-cdp-server", default-features = false }
+blitz-tui = { version = "=0.3.0-beta.6", path = "./packages/blitz-tui", default-features = false }
 blitz-traits = { version = "=0.3.0-beta.6", path = "./packages/blitz-traits", default-features = false }
 stylo_taffy = { version = "=0.3.0-beta.6", path = "./packages/stylo_taffy", default-features = false }
 dioxus-native = { version = "0.7.0", path = "./packages/dioxus-native", default-features = false }
