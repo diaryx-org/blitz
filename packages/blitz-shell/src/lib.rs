@@ -19,6 +19,8 @@ mod window;
 mod accessibility;
 #[cfg(feature = "devtools")]
 mod devtools;
+#[cfg(feature = "accessibility")]
+pub use crate::accessibility::TreeHook as AccessibilityTreeHook;
 
 pub use crate::application::BlitzApplication;
 pub use crate::event::{BlitzShellEvent, BlitzShellProxy};
