@@ -6,6 +6,7 @@ use crate::convert_events::{
 };
 use crate::dnd::IncomingDrag;
 use crate::event::{BlitzShellEvent, BlitzShellProxy, create_waker};
+use crate::wheel::{self, WheelSmoother};
 use anyrender::WindowRenderer;
 use blitz_dom::Document;
 use blitz_paint::paint_scene;
@@ -110,6 +111,13 @@ pub struct View<Rend: WindowRenderer> {
     pointer_ids: PointerIds,
     pub animation_timer: Option<Instant>,
     pub is_visible: bool,
+    /// Wheel input waiting for the frames it moves in (`wheel.rs`), where
+    /// [`wheel::SMOOTH`]; the pointer's position when it began, which every
+    /// event it gives out is aimed at, so that a glide keeps to the scroller
+    /// it started in; and the clock it runs on.
+    wheel: WheelSmoother,
+    wheel_at: PhysicalPosition<f64>,
+    wheel_clock: Instant,
     pub safe_area_insets: PhysicalInsets<u32>,
 
     #[cfg(target_arch = "wasm32")]
@@ -238,6 +246,9 @@ impl<Rend: WindowRenderer> View<Rend> {
             resize_timer_scheduled: false,
             pointer_pos: Default::default(),
             is_visible: winit_window.is_visible().unwrap_or(true),
+            wheel: WheelSmoother::default(),
+            wheel_at: Default::default(),
+            wheel_clock: Instant::now(),
             #[cfg(feature = "accessibility")]
             accessibility,
 
@@ -412,6 +423,56 @@ impl<Rend: WindowRenderer> View<Rend> {
         }
     }
 
+    /// Milliseconds on the clock the wheel smoother runs on.
+    fn wheel_now(&self) -> f64 {
+        self.wheel_clock.elapsed().as_secs_f64() * 1000.0
+    }
+
+    /// Dispatches one wheel event, aimed at `at`.
+    fn dispatch_wheel(
+        &mut self,
+        delta: BlitzWheelDelta,
+        phase: BlitzWheelPhase,
+        source: BlitzWheelSource,
+        at: PhysicalPosition<f64>,
+    ) {
+        let event = BlitzWheelEvent {
+            delta,
+            phase,
+            source,
+            coords: self.pointer_coords(at),
+            buttons: self.buttons,
+            mods: winit_modifiers_to_kbt_modifiers(self.keyboard_modifiers.state()),
+            element: Default::default(),
+        };
+        self.doc.handle_ui_event(UiEvent::Wheel(event));
+    }
+
+    /// This frame's wheel scrolling, dispatched before the document is
+    /// resolved, and what the page's handlers did with it run now, so that
+    /// it is drawn in this frame and not the next.
+    fn scroll_wheel_for_frame(&mut self) {
+        let frame = self.wheel.tick(self.wheel_now());
+        let mut dispatched = false;
+        // What the smoother gives out is its own movement, a frame's worth, and
+        // not the device's gesture: it goes out as `Moved` from an unknown
+        // source, which upstream's axis lock (blitz-dom's `wheel.rs`) passes
+        // through on both axes, as this path scrolled before the lock existed.
+        for delta in frame.deltas() {
+            self.dispatch_wheel(
+                delta,
+                BlitzWheelPhase::Moved,
+                BlitzWheelSource::Unknown,
+                self.wheel_at,
+            );
+            dispatched = true;
+        }
+        if dispatched && let Some(waker) = &self.waker {
+            let cx = std::task::Context::from_waker(waker);
+            self.doc.poll(Some(cx));
+        }
+    }
+
     pub fn redraw(&mut self) {
         #[cfg(target_os = "ios")]
         self.ios_request_redraw.set(false);
@@ -426,6 +487,9 @@ impl<Rend: WindowRenderer> View<Rend> {
         #[cfg(any(target_os = "android", target_os = "ios"))]
         self.refresh_safe_area();
 
+        if self.wheel.is_active(self.wheel_now()) {
+            self.scroll_wheel_for_frame();
+        }
         let animation_time = self.current_animation_time();
         let is_visible = self.is_visible;
 
@@ -476,7 +540,7 @@ impl<Rend: WindowRenderer> View<Rend> {
         #[cfg(feature = "accessibility")]
         self.build_accessibility_tree();
 
-        if !is_blocked && is_visible && is_animating {
+        if !is_blocked && is_visible && (is_animating || self.wheel.is_active(self.wheel_now())) {
             self.request_redraw();
         }
     }
@@ -965,7 +1029,11 @@ impl<Rend: WindowRenderer> View<Rend> {
                 };
 
                 match state {
-                    ElementState::Pressed => self.buttons |= button.into(),
+                    ElementState::Pressed => {
+                        self.buttons |= button.into();
+                        // A press stops a wheel's glide, as on any desktop.
+                        self.wheel.stop_glide();
+                    }
                     ElementState::Released => self.buttons ^= button.into(),
                 }
 
@@ -1041,27 +1109,43 @@ impl<Rend: WindowRenderer> View<Rend> {
                     }
                 };
 
-                let event = BlitzWheelEvent {
-                    delta: blitz_delta,
-                    phase: match phase {
-                        winit::event::TouchPhase::Started => BlitzWheelPhase::Started,
-                        winit::event::TouchPhase::Moved => BlitzWheelPhase::Moved,
-                        winit::event::TouchPhase::Ended => BlitzWheelPhase::Ended,
-                        winit::event::TouchPhase::Cancelled => BlitzWheelPhase::Cancelled,
-                    },
-                    source: match source {
-                        winit::event::ScrollSource::Wheel => BlitzWheelSource::Wheel,
-                        winit::event::ScrollSource::Finger => BlitzWheelSource::Finger,
-                        winit::event::ScrollSource::Momentum => BlitzWheelSource::Momentum,
-                        _ => BlitzWheelSource::Unknown,
-                    },
-                    coords: self.pointer_coords(self.pointer_pos),
-                    buttons: self.buttons,
-                    mods: winit_modifiers_to_kbt_modifiers(self.keyboard_modifiers.state()),
-                    element: Default::default()
+                let blitz_phase = match phase {
+                    winit::event::TouchPhase::Started => BlitzWheelPhase::Started,
+                    winit::event::TouchPhase::Moved => BlitzWheelPhase::Moved,
+                    winit::event::TouchPhase::Ended => BlitzWheelPhase::Ended,
+                    winit::event::TouchPhase::Cancelled => BlitzWheelPhase::Cancelled,
+                };
+                let blitz_source = match source {
+                    winit::event::ScrollSource::Wheel => BlitzWheelSource::Wheel,
+                    winit::event::ScrollSource::Finger => BlitzWheelSource::Finger,
+                    winit::event::ScrollSource::Momentum => BlitzWheelSource::Momentum,
+                    _ => BlitzWheelSource::Unknown,
                 };
 
-                self.doc.handle_ui_event(UiEvent::Wheel(event));
+                // PATCH(diaryx): where the platform leaves it to the app, the
+                // wheel moves the page once a frame, and glides on after the
+                // fingers lift (`wheel.rs`). A Ctrl- or Cmd-wheel, a zoom in
+                // most pages, goes through as it comes.
+                let mods = self.keyboard_modifiers.state();
+                if wheel::SMOOTH && !(mods.control_key() || mods.meta_key()) {
+                    if !self.wheel.is_active(self.wheel_now()) {
+                        self.wheel_at = self.pointer_pos;
+                    }
+                    let now = self.wheel_now();
+                    self.wheel.push(now, blitz_delta, phase);
+                    self.request_redraw();
+                } else {
+                    if self.wheel.is_active(self.wheel_now()) {
+                        self.wheel.finish();
+                        self.scroll_wheel_for_frame();
+                    }
+                    self.dispatch_wheel(blitz_delta, blitz_phase, blitz_source, self.pointer_pos);
+                }
+            }
+            // Two fingers set down on the trackpad stop a glide (Wayland's
+            // hold gesture), as they do in the rest of the desktop.
+            WindowEvent::HoldGesture { phase: winit::event::TouchPhase::Started, .. } => {
+                self.wheel.stop_glide();
             }
             WindowEvent::Focused(_) => {}
             WindowEvent::TouchpadPressure { .. } => {}
