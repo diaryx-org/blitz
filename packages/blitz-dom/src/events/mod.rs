@@ -1,4 +1,6 @@
 mod driver;
+#[cfg(feature = "file-input")]
+mod file_input;
 mod ime;
 mod keyboard;
 mod pointer;
@@ -98,6 +100,7 @@ fn map_dom_event_to_ui_event(
         DomEventData::ContextMenu(_) => None,
         DomEventData::DoubleClick(_) => None,
         DomEventData::Input(_) => None,
+        DomEventData::Change(_) | DomEventData::Cancel(_) => None,
         DomEventData::Wheel(data) => Some(UiEvent::Wheel(data)),
         DomEventData::Scroll(_) => None,
         DomEventData::Resize(_) => None,
@@ -297,6 +300,9 @@ pub(crate) fn handle_dom_event(
             handle_ime_event(doc, event.clone());
         }
         DomEventData::Input(_) => {
+            // Do nothing (no default action)
+        }
+        DomEventData::Change(_) | DomEventData::Cancel(_) => {
             // Do nothing (no default action)
         }
         DomEventData::ContextMenu(_) => {

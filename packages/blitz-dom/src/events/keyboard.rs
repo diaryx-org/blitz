@@ -105,7 +105,7 @@ impl BaseDocument {
         match event {
             GeneratedTextInputEvent::Input => {
                 let value = input_data.value().to_string();
-                self.queue_ua_event(node_id, DomEventData::Input(BlitzInputEvent { value }));
+                self.queue_ua_event(node_id, DomEventData::Input(BlitzInputEvent { value, files: Vec::new() }));
                 self.shell_provider.request_redraw();
             }
             GeneratedTextInputEvent::Select | GeneratedTextInputEvent::PreEditChange => {

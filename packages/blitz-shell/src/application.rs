@@ -151,6 +151,15 @@ impl<Rend: WindowRenderer> BlitzApplication<Rend> {
             BlitzShellEvent::DevtoolsPoll => self.process_devtools_messages(),
             #[cfg(feature = "devtools")]
             BlitzShellEvent::OpenDevtools { doc_id } => self.open_devtools(doc_id),
+            BlitzShellEvent::FilesChosen {
+                window_id,
+                target,
+                files,
+            } => {
+                if let Some(window) = self.windows.get_mut(&window_id) {
+                    window.files_chosen(target, files);
+                }
+            }
             BlitzShellEvent::Embedder(_) => {
                 // Do nothing. Should be handled by embedders (if required).
             }

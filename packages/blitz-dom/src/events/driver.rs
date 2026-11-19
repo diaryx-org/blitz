@@ -342,6 +342,7 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
             UiEvent::DragOver(_) => drag_target,
             UiEvent::DragLeave(_) => drag_target,
             UiEvent::Drop(_) => drag_target,
+            UiEvent::FilesChosen { target, .. } => Some(target),
         };
         // Fall back to the root element. A document without a root element (e.g. an
         // empty iframe sub-document) has no event target, so there is nothing to do.
@@ -420,6 +421,19 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
                     DomEventData::DragLeave(data)
                 };
                 self.handle_dom_event(DomEvent::new(target, data, EventDispatchSource::Input));
+            }
+            // PATCH(diaryx): the picker's answer for a file input: its files,
+            // then `input` and `change`, or `cancel`.
+            UiEvent::FilesChosen { target, files } => {
+                #[cfg(feature = "file-input")]
+                {
+                    let events = self.doc.inner_mut().files_chosen(target, files);
+                    for event in events {
+                        self.handle_dom_event(event);
+                    }
+                }
+                #[cfg(not(feature = "file-input"))]
+                let _ = (target, files);
             }
         };
 
