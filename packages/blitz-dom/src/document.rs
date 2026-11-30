@@ -4205,3 +4205,79 @@ mod change_tracking_tests {
         assert!(doc.has_changes());
     }
 }
+
+#[cfg(test)]
+mod viewport_units_tests {
+    use super::*;
+    use crate::{Attribute, qual_name};
+    use blitz_traits::shell::ColorScheme;
+
+    /// `<html><body style="display:block;margin:0;height:100vh">`, laid out in a window
+    /// `w`×`h` CSS pixels at `scale`.
+    fn make_doc(w: u32, h: u32, scale: f32) -> (BaseDocument, NodeId) {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(
+                (w as f32 * scale) as u32,
+                (h as f32 * scale) as u32,
+                scale,
+                ColorScheme::Light,
+            )),
+            ..Default::default()
+        });
+        let root_id = doc.root_node().id;
+        let mut mutator = doc.mutate();
+        let html = mutator.create_element(qual_name!("html"), vec![]);
+        let body = mutator.create_element(
+            qual_name!("body"),
+            vec![Attribute {
+                name: qual_name!("style"),
+                value: "display:block;margin:0;height:100vh".to_string(),
+            }],
+        );
+        mutator.append_children(html, &[body]);
+        mutator.append_children(root_id, &[html]);
+        drop(mutator);
+        doc.resolve(0.0);
+        (doc, body)
+    }
+
+    fn height(doc: &BaseDocument, node: NodeId) -> f32 {
+        doc.nodes[node].final_layout().size.height
+    }
+
+    /// A window moved to a screen of another scale: winit reports the new
+    /// backing size first, at the old scale (the page seen half as tall),
+    /// then the new scale, with a frame between.
+    #[test]
+    fn vh_follows_a_move_to_another_scale() {
+        let (mut doc, body) = make_doc(800, 600, 2.0);
+        assert_eq!(height(&doc, body), 600.0);
+
+        doc.viewport_mut().window_size = (800, 600);
+        doc.resolve(0.0);
+        assert_eq!(height(&doc, body), 300.0);
+
+        doc.viewport_mut().set_hidpi_scale(1.0);
+        doc.resolve(0.0);
+        assert_eq!(height(&doc, body), 600.0);
+    }
+
+    /// A rebuild of the device that leaves the CSS viewport alone (a change
+    /// of scale alone) must not lose track of styles that use viewport
+    /// units: the next resize has to resolve them again.
+    #[test]
+    fn vh_follows_a_resize_after_a_scale_change() {
+        let (mut doc, body) = make_doc(800, 600, 2.0);
+
+        let mut v = doc.viewport_mut();
+        v.window_size = (800, 600);
+        v.set_hidpi_scale(1.0);
+        drop(v);
+        doc.resolve(0.0);
+        assert_eq!(height(&doc, body), 600.0);
+
+        doc.viewport_mut().window_size = (800, 400);
+        doc.resolve(0.0);
+        assert_eq!(height(&doc, body), 400.0);
+    }
+}
