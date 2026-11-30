@@ -9,7 +9,9 @@ use kurbo::{Affine, Diagonal2, Rect, Shape, Stroke};
 use peniko::{BlendMode, Color, Compose, Fill, FontData, Mix, StyleRef};
 use vello_common::paint::PaintType;
 
-use crate::common::{DEFAULT_TOLERANCE, ImageCache, LayerKind, supports_glyph_caching};
+use crate::common::{
+    DEFAULT_TOLERANCE, ImageCache, LayerKind, has_bitmap_glyphs, supports_glyph_caching,
+};
 use anyrender::ResourceId;
 use peniko::ImageBrush;
 use vello_common::TextureId;
@@ -216,7 +218,7 @@ impl PaintScene for WebGlScenePainter<'_> {
         transform: Affine,
         clip: &impl Shape,
         filter: Option<Arc<Filter>>,
-        _backdrop_filter: Option<Arc<Filter>>,
+        backdrop_filter: Option<Arc<Filter>>,
     ) {
         let (filter, region) = match filter.as_deref().and_then(crate::common::convert_filter) {
             Some(converted) => (
@@ -225,6 +227,10 @@ impl PaintScene for WebGlScenePainter<'_> {
             ),
             None => (None, None),
         };
+        // PATCH(diaryx): the backdrop, which vello_gpu draws through the layer's own clip path.
+        let backdrop_filter = backdrop_filter
+            .as_deref()
+            .and_then(crate::common::convert_filter);
         self.scene.set_transform(transform);
         if let Some(region) = &region {
             self.scene.push_clip_rect(region);
@@ -236,8 +242,19 @@ impl PaintScene for WebGlScenePainter<'_> {
             self.scene
                 .push_clip_path(&clip.into_path(DEFAULT_TOLERANCE));
         }
-        self.scene
-            .push_layer(None, Some(blend.into()), Some(alpha), None, filter);
+        if backdrop_filter.is_some() {
+            self.scene.push_layer_with_backdrop(
+                Some(&clip.into_path(DEFAULT_TOLERANCE)),
+                Some(blend.into()),
+                Some(alpha),
+                None,
+                filter,
+                backdrop_filter,
+            );
+        } else {
+            self.scene
+                .push_layer(None, Some(blend.into()), Some(alpha), None, filter);
+        }
         match &region {
             Some(region) => {
                 self.scene.push_clip_rect(region);
@@ -429,6 +446,10 @@ impl PaintScene for WebGlScenePainter<'_> {
         let glyph_caching = anti_aliasing.is_enabled()
             && self.glyph_caching
             && supports_glyph_caching(transform, glyph_transform);
+        // PATCH(diaryx): a font with bitmap glyphs (Apple Color Emoji) is drawn through glifo's
+        // atlas whatever the options and transform: vello_gpu can draw a bitmap glyph only from
+        // there, and uncached it is a pixmap paint, which vello_gpu panics on.
+        let glyph_caching = glyph_caching || has_bitmap_glyphs(font);
         let style: StyleRef<'a> = style.into();
         match style {
             StyleRef::Fill(fill) => {
