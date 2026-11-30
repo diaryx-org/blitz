@@ -1,16 +1,18 @@
-# vello_gpu 0.3.0, patched
+# vello_gpu 0.4.0, patched
 
-The renderer under anyrender_vello_hybrid 0.11, Blitz's default `vello-hybrid`
+The renderer under anyrender_vello_gpu 0.12, Blitz's default `vello-gpu`
 renderer, kept here beside the Blitz it draws. It was vendored unmodified
-from crates.io on 2026-10-20 (linebender/vello at f3000c8d, `vello_gpu/`);
-`git log -p -- patches/vello_gpu` here is the patch.
+from crates.io on 2026-11-29 (linebender/vello at b7e8f523, `vello_gpu/`),
+and before that 0.3.0 on 2026-10-20; `git log -p -- patches/vello_gpu` here
+is the patch. vello_gpu 0.4 draws neither backdrop filters nor color
+matrices of its own, so both halves were carried over.
 
 Consumers take it with `[patch.crates-io]`, beside
-`patches/anyrender_vello_hybrid` and `patches/glifo`, from this repository's
+`patches/anyrender_vello_gpu` and `patches/glifo`, from this repository's
 branch the rest of their Blitz comes from, `{ git =
 "https://github.com/diaryx-org/blitz", branch = "leaf" }`. Its manifest is the
 published one, which takes vello_common and vello_gpu_shaders from crates.io;
-neither is patched.
+vello_gpu_shaders is patched beside it, for the color matrix pass.
 
 ## What was missing
 
@@ -51,10 +53,10 @@ filter allocation as large as the scene.
 parent. Marked `PATCH(diaryx)`. Three scheduler tests: a backdrop at the root
 renders the root into a layer and filters once, a nested one reads its
 parent, and one without a clip draws none. They read a font from the vello
-repository's `assets/`, so they run in a checkout of linebender/vello: the
-crate's 126 unit tests pass there.
+repository's `assets/`, so they run beside linebender/vello's `assets/`
+(at b7e8f523): the crate's 143 unit tests pass there on 0.4.
 
-Checked on a Mac, in unit's gallery built on `vello-hybrid`: a rounded panel
+Checked on 0.3, on a Mac, in unit's gallery built on `vello-hybrid`: a rounded panel
 with `backdrop-filter: blur(12px)` over a gradient and cards, light and dark,
 shows them blurred through its rounded corners, its own text sharp on top.
 
@@ -85,19 +87,21 @@ shape (the "gooey" effect), and how unit's liquid themes join their pieces.
 `FilterContext::push` (`src/filter.rs`) now takes a filter as one primitive
 it draws (an offset, a flood, a blur or a drop shadow), then any color
 matrices, folded into one. The matrix is stored as five columns in the two
-records after the filter's own, flagged in its header, and
-`FilterPassPlan::init` runs a `COLOR_MATRIX` pass after the filter's other
-passes; the pass is in `patches/vello_gpu_shaders`. A filter of a matrix
+records after the filter's own (from texel 4: a record is 64 bytes in 0.4),
+flagged in its header's bit 20, the first 0.4's per-axis blur parameters
+leave free, and
+`FilterPassPlan::init` runs a `COLOR_MATRIX` pass (13) after the filter's
+other passes; the pass is in `patches/vello_gpu_shaders`. A filter of a matrix
 alone has a type of its own with no other passes. Folding skips the clamp
 `feColorMatrix` applies between two matrices. A primitive of any other kind,
-or a second drawn one, is skipped rather than panicking. Five tests; the
-crate's 131 unit tests pass.
+or a second drawn one, is skipped rather than panicking. Five tests, among
+the 143 above.
 
-Checked in unit's gallery: `brightness(0.6)` darkens, and two blurred circles
+Checked on 0.3, in unit's gallery: `brightness(0.6)` darkens, and two blurred circles
 under `contrast(20)` on white join into one shape with a neck as one moves
 away, animated, and part.
 
 ## When it goes
 
 When vello_gpu draws backdrop filters and color matrices and
-anyrender_vello_hybrid passes them on, and dioxus-native moves to those releases. Not reported upstream yet.
+anyrender_vello_gpu passes them on, and dioxus-native moves to those releases. Not reported upstream yet.
