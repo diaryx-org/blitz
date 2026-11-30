@@ -8,7 +8,7 @@
 
 use blitz_test_harness::Harness;
 use cursor_icon::CursorIcon;
-use dioxus::prelude::*;
+use dioxus_core::prelude::*;
 
 /// A label, then a page that cancels `mousedown`, as leaf's editor does.
 fn label_then_cancelling_page() -> Element {

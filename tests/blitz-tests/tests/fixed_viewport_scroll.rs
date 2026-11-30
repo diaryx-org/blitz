@@ -7,7 +7,7 @@
 use blitz_dom::Point;
 use blitz_test_harness::Harness;
 use blitz_traits::node_id::NodeId;
-use dioxus::prelude::*;
+use dioxus_core::prelude::*;
 
 const PAGE: &str = "<html><body style='margin:0'>\
     <div id=tall style='height:3000px'></div>\

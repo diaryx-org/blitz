@@ -1573,6 +1573,8 @@ impl<'doc> DocumentMutator<'doc> {
             let value = value.to_string();
             let id = self.create_text_node(&value);
             self.append_children(target_id, &[id]);
+            // The file input's arm follows only with `file-input`.
+            #[cfg_attr(not(feature = "file-input"), allow(clippy::needless_return))]
             return;
         }
         #[cfg(feature = "file-input")]

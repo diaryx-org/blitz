@@ -38,7 +38,7 @@ pub(crate) fn convert_filters(
         effects.extend(svg_filter_effects(&id, dom));
     }
 
-    (!effects.is_empty()).then(|| Filter::linear_list(effects.into_iter(), bounds))
+    (!effects.is_empty()).then(|| Filter::linear_list(effects, bounds))
 }
 
 /// The id a `url(#id)` in the custom property names, if it holds one.
