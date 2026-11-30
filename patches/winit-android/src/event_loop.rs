@@ -13,7 +13,9 @@ use dpi::{PhysicalInsets, PhysicalPosition, PhysicalSize, Position, Size};
 use tracing::{debug, trace, warn};
 use winit_core::application::ApplicationHandler;
 use winit_core::cursor::{Cursor, CustomCursor, CustomCursorSource};
-use winit_core::error::{EventLoopError, NotSupportedError, RequestError};
+use winit_core::error::{
+    CreateWindowError, CustomCursorError, EventLoopError, NotSupportedError, RequestError,
+};
 use winit_core::event::{self, DeviceId, FingerId, Force, StartCause, SurfaceSizeWriter};
 use winit_core::event_loop::pump_events::PumpStatus;
 use winit_core::event_loop::{
@@ -141,8 +143,6 @@ impl EventLoop {
         );
 
         let event_loop_proxy = Arc::new(EventLoopProxy::new(android_app.create_waker()));
-        // leaf patch: wake for an `Ime` event the application sends.
-        crate::ime::set_waker(android_app.create_waker());
 
         let redraw_flag = SharedFlag::new();
 
@@ -248,13 +248,9 @@ impl EventLoop {
                     app.suspended(self.window_target());
                 },
                 MainEvent::Destroy => {
-                    // leaf patch: the activity is gone, so end the event loop
-                    // and drop the application with it. Left running, the
-                    // loop outlived its activity in a process Android keeps
-                    // for the next one, whose `android_main` then could not
-                    // make an event loop (`RecreationAttempt`) and never drew.
-                    debug!("App Destroyed - exiting the event loop");
-                    self.window_target.exit();
+                    // XXX: maybe exit mainloop to drop things before being
+                    // killed by the OS?
+                    warn!("TODO: forward onDestroy notification to application");
                 },
                 MainEvent::InsetsChanged { .. } => {
                     // XXX: how to forward this state to applications?
@@ -285,13 +281,6 @@ impl EventLoop {
             Err(err) => {
                 tracing::warn!("Failed to get input events iterator: {err:?}");
             },
-        }
-
-        // leaf patch: the input method's events, from the application's own
-        // connection to it (`ime.rs`).
-        for ime in crate::ime::take() {
-            let event = event::WindowEvent::Ime(ime);
-            app.window_event(&self.window_target, GLOBAL_WINDOW, event);
         }
 
         if self.window_target.event_loop_proxy.wake_up.swap(false, Ordering::Relaxed) {
@@ -348,14 +337,6 @@ impl EventLoop {
                     ))),
                     MotionAction::Move | MotionAction::Cancel => {
                         Some(Box::new(motion_event.pointers()))
-                    },
-                    // leaf patch: a hover, unhandled, goes on to the window's
-                    // views, as it would without a NativeActivity. TalkBack's
-                    // explore-by-touch sends a finger as hovers, which an
-                    // accessibility delegate on a view answers.
-                    MotionAction::HoverEnter | MotionAction::HoverMove | MotionAction::HoverExit => {
-                        input_status = InputStatus::Unhandled;
-                        None
                     },
                     // TODO mouse events
                     _ => None,
@@ -593,9 +574,7 @@ impl EventLoop {
 
         timeout = if self.running
             && (self.pending_redraw
-                || self.window_target.event_loop_proxy.wake_up.load(Ordering::Relaxed)
-                // leaf patch
-                || crate::ime::pending())
+                || self.window_target.event_loop_proxy.wake_up.load(Ordering::Relaxed))
         {
             // If we already have work to do then we don't want to block on the next poll
             Some(Duration::ZERO)
@@ -628,9 +607,7 @@ impl EventLoop {
                     self.pending_redraw |= self.redraw_flag.get_and_reset();
                     if !self.running
                         || (!self.pending_redraw
-                            && !self.window_target.event_loop_proxy.wake_up.load(Ordering::Relaxed)
-                            // leaf patch: an `Ime` event to deliver.
-                            && !crate::ime::pending())
+                            && !self.window_target.event_loop_proxy.wake_up.load(Ordering::Relaxed))
                     {
                         return;
                     }
@@ -699,7 +676,7 @@ impl EventLoopProvider for EventLoop {
     fn create_custom_cursor(
         &self,
         custom_cursor: CustomCursorSource,
-    ) -> Result<CustomCursor, RequestError> {
+    ) -> Result<CustomCursor, CustomCursorError> {
         self.window_target().create_custom_cursor(custom_cursor)
     }
 }
@@ -751,15 +728,15 @@ impl RootActiveEventLoop for ActiveEventLoop {
     fn create_window(
         &self,
         window_attributes: WindowAttributes,
-    ) -> Result<Box<dyn CoreWindow>, RequestError> {
+    ) -> Result<Box<dyn CoreWindow>, CreateWindowError> {
         Ok(Box::new(Window::new(self, window_attributes)?))
     }
 
     fn create_custom_cursor(
         &self,
         _source: CustomCursorSource,
-    ) -> Result<CustomCursor, RequestError> {
-        Err(NotSupportedError::new("create_custom_cursor is not supported").into())
+    ) -> Result<CustomCursor, CustomCursorError> {
+        Err(CustomCursorError::NotSupported)
     }
 
     fn available_monitors(&self) -> Box<dyn Iterator<Item = CoreMonitorHandle>> {
@@ -832,11 +809,11 @@ impl Window {
     pub(crate) fn new(
         el: &ActiveEventLoop,
         window_attrs: window::WindowAttributes,
-    ) -> Result<Self, RequestError> {
-        if window_attrs.window_type() == window::WindowType::Popup {
-            return Err(RequestError::NotSupported(NotSupportedError::new(
-                "Popups are not implemented for Android",
-            )));
+    ) -> Result<Self, CreateWindowError> {
+        match window_attrs.window_type() {
+            window::WindowType::Window => (),
+            window::WindowType::Popup => return Err(CreateWindowError::PopupNotSupported),
+            _ => panic!("Unknown WindowType"),
         }
 
         // FIXME this ignores the rest of the requested window attributes
@@ -1070,7 +1047,7 @@ impl CoreWindow for Window {
     }
 
     fn drag_resize_window(&self, _direction: ResizeDirection) -> Result<(), RequestError> {
-        Err(NotSupportedError::new("drag_resize_window").into())
+        Err(NotSupportedError::new("drag_resize_window is not supported").into())
     }
 
     #[inline]
