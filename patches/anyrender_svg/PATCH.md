@@ -1,7 +1,8 @@
-# anyrender_svg 0.15.0, patched
+# anyrender_svg 0.16.0, patched
 
 The crate blitz-paint draws an SVG `<img>` with, kept here beside the Blitz
-that calls it. Vendored from crates.io on 2026-10-29; `git log -p --
+that calls it. Vendored from crates.io on 2026-10-29, and moved to 0.16.0 (anyrender 0.15,
+usvg 0.50) with Blitz 0.3.0-beta.6 on 2026-11-29; `git log -p --
 patches/anyrender_svg` here is the patch.
 
 Consumers take it with `[patch.crates-io]` in their root manifest, from this
@@ -44,4 +45,8 @@ header before any orientation. `src/util.rs` and `src/render.rs`, marked
 
     cargo test --manifest-path patches/anyrender_svg/Cargo.toml
 
-Neither is upstream yet.
+Neither is upstream yet: 0.16.0 still decodes on every draw and ignores
+the orientation. Since 0.16.0 an image is drawn with the transform
+`render_group` composes from each node's own, not usvg's `abs_transform`,
+and the fit goes after that; an `feImage`'s scene is drawn through the same
+`render_group`, so its pictures are decoded once too.
