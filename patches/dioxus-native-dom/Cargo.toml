@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "dioxus-native-dom"
-version = "0.8.0-alpha.3"
+version = "0.8.0-alpha.4"
 authors = [
     "Jonathan Kelley",
     "Nico Burns",
@@ -63,23 +63,24 @@ writing-mode = ["blitz-dom/writing-mode"]
 name = "dioxus_native_dom"
 path = "src/lib.rs"
 
+[[test]]
+name = "events"
+path = "tests/events.rs"
+
 [dependencies.blitz-dom]
-version = "=0.3.0-beta.4"
+version = "=0.3.0-beta.6"
 features = ["custom-widget"]
 default-features = false
 
 [dependencies.blitz-traits]
-version = "=0.3.0-beta.4"
-
-[dependencies.dioxus-core]
-version = "=0.8.0-alpha.3"
+version = "=0.3.0-beta.6"
 
 [dependencies.dioxus-html]
-version = "=0.8.0-alpha.3"
+version = "=0.8.0-alpha.4"
 default-features = false
 
-[dependencies.bytes]
-version = "1"
+[dependencies.dioxus-vdom]
+version = "=0.8.0-alpha.4"
 
 [dependencies.futures-util]
 version = "0.3.32"
@@ -89,9 +90,9 @@ default-features = false
 version = "0.8"
 default-features = false
 
-[dependencies.rustc-hash]
-version = "2.1.1"
-
 [dependencies.tracing]
 version = "0.1.44"
 optional = true
+
+[dev-dependencies.blitz-html]
+version = "=0.3.0-beta.6"
