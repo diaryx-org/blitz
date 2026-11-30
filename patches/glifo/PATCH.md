@@ -1,12 +1,14 @@
-# glifo 0.4.0, patched
+# glifo 0.5.0, patched
 
-The glyph renderer vello_gpu 0.3 draws text with, under
-anyrender_vello_hybrid. It was vendored unmodified from crates.io on
-2026-10-20 (linebender/vello at f3000c8d, `glifo/`); `git log -p --
-patches/glifo` here is the patch.
+The glyph renderer vello_gpu 0.4 draws text with, under
+anyrender_vello_gpu. It was vendored unmodified from crates.io on
+2026-11-29 (linebender/vello at b7e8f523, `glifo/`), and before that 0.4.0
+on 2026-10-20; `git log -p -- patches/glifo` here is the patch.
+glifo 0.5 changed nothing the patch touches: the two bounds below are as
+they were, and the patch applied unchanged.
 
 Consumers take it with `[patch.crates-io]`, beside
-`patches/anyrender_vello_hybrid`, from this repository's branch the rest of
+`patches/anyrender_vello_gpu`, from this repository's branch the rest of
 their Blitz comes from, `{ git = "https://github.com/diaryx-org/blitz",
 branch = "leaf" }`. Classic `vello` does not use glifo, so a build with it
 is unchanged; Cargo warns the patch is unused there.
@@ -37,11 +39,12 @@ the bitmap half of `rejects_skewed_transforms` and
 `large_or_skewed_bitmap_glyph_is_cached` draws a strike at 200 px and in a
 skew and finds one atlas entry. It fails without the patch. The tests read
 fonts from the vello repository's `assets/`, so they run in a checkout of
-linebender/vello, not here: `cargo test --features png` there passes, 27
-tests.
+linebender/vello, not here: `cargo test --features png` beside its
+`assets/` (at b7e8f523) passes, 29 tests on 0.5.
 
 ## When it goes
 
 When glifo caches a bitmap glyph regardless of the run's size and of a
 skew, or vello_gpu draws a pixmap paint, and vello_gpu and
-anyrender_vello_hybrid move to that release. Not reported upstream yet.
+anyrender_vello_gpu move to that release. vello_gpu 0.4 still cannot: a
+pixmap paint is `unimplemented!` there. Not reported upstream yet.
