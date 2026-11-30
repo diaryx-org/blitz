@@ -7,7 +7,7 @@
 
 use blitz_dom::DocumentConfig;
 use dioxus::prelude::*;
-use dioxus_core::VirtualDom;
+use dioxus_vdom::VirtualDom;
 use dioxus_native_dom::DioxusDocument;
 
 fn app() -> Element {

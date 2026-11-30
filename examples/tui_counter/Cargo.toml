@@ -9,8 +9,9 @@ publish = false
 blitz-tui = { workspace = true, features = ["svg"] }
 blitz-dom = { workspace = true, features = ["system-fonts"] }
 dioxus-native-dom = { workspace = true, features = ["system-fonts"] }
-dioxus = { workspace = true, features = ["macro", "html", "signals", "hooks"] }
-dioxus-core = { workspace = true }
+# Upstream no longer names dioxus in the workspace; its version is dioxus-native-dom's.
+dioxus = { version = "0.8.0-alpha.4", features = ["macro", "html", "signals", "hooks"] }
+dioxus-vdom = { workspace = true }
 
 [dev-dependencies]
 blitz-traits = { workspace = true }
