@@ -8,16 +8,15 @@ use std::time::{Duration, Instant};
 use std::{iter, mem, slice};
 
 use bitflags::bitflags;
-use dpi::PhysicalSize;
 use orbclient::{
     ButtonEvent, EventOption, FocusEvent, HoverEvent, KeyEvent, MouseEvent, MouseRelativeEvent,
-    MoveEvent, QuitEvent, ResizeEvent, ScaleEvent, ScrollEvent, TextInputEvent,
+    MoveEvent, QuitEvent, ResizeEvent, ScrollEvent, TextInputEvent,
 };
 use redox_event::{EventFlags, EventQueue, UserData};
 use smol_str::SmolStr;
 use winit_core::application::ApplicationHandler;
 use winit_core::cursor::{CustomCursor, CustomCursorSource};
-use winit_core::error::{EventLoopError, NotSupportedError, RequestError};
+use winit_core::error::{CreateWindowError, CustomCursorError, EventLoopError};
 use winit_core::event::{self, Modifiers, StartCause};
 use winit_core::event_loop::pump_events::PumpStatus;
 use winit_core::event_loop::{
@@ -357,7 +356,6 @@ impl EventLoop {
     }
 
     fn process_event<A: ApplicationHandler>(
-        window: &RedoxSocket,
         window_id: WindowId,
         event_option: EventOption,
         event_state: &mut EventState,
@@ -441,10 +439,7 @@ impl EventLoop {
                 event_state.text_input_event = Some(event);
             },
             EventOption::Mouse(MouseEvent { x, y }) => {
-                // A scalable window is given the pointer in points: back to pixels.
-                let scale = window.scale();
-                event_state.mouse_pos =
-                    ((x as f64 * scale).round() as i32, (y as f64 * scale).round() as i32);
+                event_state.mouse_pos = (x, y);
                 app.window_event(window_target, window_id, event::WindowEvent::PointerMoved {
                     device_id: None,
                     primary: true,
@@ -474,6 +469,7 @@ impl EventLoop {
                     device_id: None,
                     delta: event::MouseScrollDelta::LineDelta(x as f32, y as f32),
                     phase: event::TouchPhase::Moved,
+                    source: event::ScrollSource::Unknown,
                 });
             },
             EventOption::Quit(QuitEvent {}) => {
@@ -498,49 +494,6 @@ impl EventLoop {
 
                 // Acknowledge resize after event loop.
                 event_state.resize_opt = Some((width, height));
-            },
-            EventOption::Scale(ScaleEvent { scale, baseline }) => {
-                if scale <= 0 || baseline <= 0 {
-                    return;
-                }
-                let new = scale as f64 / baseline as f64;
-                let old = window.scale();
-                if new == old {
-                    return;
-                }
-                window.set_scale(new);
-
-                // The window keeps its size in points: its pixels grow with the scale,
-                // unless Orbital sized it to the screen (maximized or fullscreen).
-                let mut buf: [u8; 4096] = [0; 4096];
-                let path = window.fpath(&mut buf).expect("failed to read properties");
-                let properties = WindowProperties::new(path);
-                let current = PhysicalSize::new(properties.w, properties.h);
-                let fills_screen = properties.flags.contains('m') || properties.flags.contains('M');
-                let suggested = if fills_screen {
-                    current
-                } else {
-                    PhysicalSize::new(
-                        (current.width as f64 * new / old).round() as u32,
-                        (current.height as f64 * new / old).round() as u32,
-                    )
-                };
-                let size = Arc::new(Mutex::new(suggested));
-                app.window_event(window_target, window_id, event::WindowEvent::ScaleFactorChanged {
-                    scale_factor: new,
-                    surface_size_writer: event::SurfaceSizeWriter::new(Arc::downgrade(&size)),
-                });
-                let size = *size.lock().unwrap();
-                if size != current {
-                    // Orbital sends no `ResizeEvent` for a size the app sets: say it here.
-                    app.window_event(
-                        window_target,
-                        window_id,
-                        event::WindowEvent::SurfaceResized(size),
-                    );
-                }
-                // Set the size (when it changed) and redraw, after the loop.
-                event_state.resize_opt = Some((size.width, size.height));
             },
             // TODO: Screen, Clipboard, Drop
             EventOption::Hover(HoverEvent { entered }) => {
@@ -663,7 +616,6 @@ impl EventLoop {
 
                 for orbital_event in events {
                     Self::process_event(
-                        window,
                         window_id,
                         orbital_event.to_option(),
                         event_state,
@@ -825,7 +777,7 @@ impl EventLoopProvider for EventLoop {
     fn create_custom_cursor(
         &self,
         custom_cursor: CustomCursorSource,
-    ) -> Result<CustomCursor, RequestError> {
+    ) -> Result<CustomCursor, CustomCursorError> {
         self.window_target().create_custom_cursor(custom_cursor)
     }
 }
@@ -874,12 +826,15 @@ impl RootActiveEventLoop for ActiveEventLoop {
     fn create_window(
         &self,
         window_attributes: winit_core::window::WindowAttributes,
-    ) -> Result<Box<dyn CoreWindow>, RequestError> {
+    ) -> Result<Box<dyn CoreWindow>, CreateWindowError> {
         Ok(Box::new(Window::new(self, window_attributes)?))
     }
 
-    fn create_custom_cursor(&self, _: CustomCursorSource) -> Result<CustomCursor, RequestError> {
-        Err(NotSupportedError::new("create_custom_cursor is not supported").into())
+    fn create_custom_cursor(
+        &self,
+        _: CustomCursorSource,
+    ) -> Result<CustomCursor, CustomCursorError> {
+        Err(CustomCursorError::NotSupported)
     }
 
     fn available_monitors(&self) -> Box<dyn Iterator<Item = winit_core::monitor::MonitorHandle>> {

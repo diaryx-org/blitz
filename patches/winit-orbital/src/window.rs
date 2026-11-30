@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use dpi::{PhysicalInsets, PhysicalPosition, PhysicalSize, Position, Size};
 use redox_event::EventFlags;
 use winit_core::cursor::Cursor;
-use winit_core::error::{NotSupportedError, RequestError};
+use winit_core::error::{CreateWindowError, NotSupportedError, RequestError};
 use winit_core::monitor::{Fullscreen, MonitorHandle as CoreMonitorHandle};
 use winit_core::window::{self, Window as CoreWindow, WindowId};
 
@@ -22,7 +22,6 @@ const ORBITAL_FLAG_BORDERLESS: char = 'l';
 const ORBITAL_FLAG_MAXIMIZED: char = 'm';
 const ORBITAL_FLAG_FULLSCREEN: char = 'M';
 const ORBITAL_FLAG_RESIZABLE: char = 'r';
-const ORBITAL_FLAG_SCALABLE: char = 's';
 const ORBITAL_FLAG_TRANSPARENT: char = 't';
 
 #[derive(Debug)]
@@ -37,11 +36,11 @@ impl Window {
     pub(crate) fn new(
         el: &ActiveEventLoop,
         attrs: window::WindowAttributes,
-    ) -> Result<Self, RequestError> {
-        if attrs.window_type() == window::WindowType::Popup {
-            return Err(RequestError::NotSupported(NotSupportedError::new(
-                "Popups are not implemented for Orbital",
-            )));
+    ) -> Result<Self, CreateWindowError> {
+        match attrs.window_type() {
+            window::WindowType::Window => (),
+            window::WindowType::Popup => return Err(CreateWindowError::PopupNotSupported),
+            _ => panic!("Unknown WindowType"),
         }
 
         let scale = 1.;
@@ -61,13 +60,8 @@ impl Window {
 
         // TODO: min/max surface_size
 
-        // Async by default. Scalable: on a HiDPI screen Orbital sends the window a
-        // `ScaleEvent`, which becomes its scale factor (`EventOption::Scale` in
-        // `event_loop.rs`), and gives the pointer in points, not pixels. The size
-        // asked for here is in points, as at scale 1: the window grows to pixels
-        // when the scale comes.
+        // Async by default.
         let mut flag_str = ORBITAL_FLAG_ASYNC.to_string();
-        flag_str.push(ORBITAL_FLAG_SCALABLE);
 
         // Fullscreen takes precedence over maximize
         if let Some(Fullscreen::Borderless(_)) = attrs.fullscreen {
@@ -113,7 +107,7 @@ impl Window {
             h,
             title: &attrs.title,
         })
-        .expect("failed to open window");
+        .map_err(|e| os_error!(e))?;
 
         // Add to event socket.
         el.event_socket.subscribe(window.fd(), EventSource::Orbital, EventFlags::READ).unwrap();
@@ -195,7 +189,7 @@ impl CoreWindow for Window {
 
     #[inline]
     fn scale_factor(&self) -> f64 {
-        self.window_socket.scale()
+        1.
     }
 
     #[inline]
@@ -250,9 +244,7 @@ impl CoreWindow for Window {
     fn request_surface_size(&self, size: Size) -> Option<PhysicalSize<u32>> {
         let (w, h): (u32, u32) = size.to_physical::<u32>(self.scale_factor()).into();
         self.window_socket.write(format!("S,{w},{h}").as_bytes()).expect("failed to set size");
-        // Orbital resizes the window at once and sends no `ResizeEvent` for a size
-        // the app asked for, so the new size is the answer, not an event to come.
-        Some((w, h).into())
+        None
     }
 
     #[inline]
