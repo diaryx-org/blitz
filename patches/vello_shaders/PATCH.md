@@ -1,7 +1,8 @@
-# vello_shaders 0.11.0, patched
+# vello_shaders 0.12.0, patched
 
-The shaders vello 0.11 draws with. Vendored unmodified from crates.io on
-2026-11-02; `git log -p -- patches/vello_shaders` here is the patch.
+The shaders vello 0.12 draws with. Vendored unmodified from crates.io on
+2026-11-02 (0.11.0), and moved to 0.12.0 with Blitz 0.3.0-beta.6 on
+2026-11-29; `git log -p -- patches/vello_shaders` here is the patch.
 
 Consumers take it with `[patch.crates-io]` in their root manifest, from this
 repository's branch the rest of their Blitz comes from, `{ git =
@@ -48,4 +49,6 @@ needed, and vello and wgpu are the published ones. Marked `PATCH(diaryx)`.
 
 ## When it goes
 
-When vello releases the same fix. Not reported upstream yet.
+When vello releases the same fix. Not reported upstream yet; 0.12.0 has the
+same six reads (its `tile_alloc` now broadcasts the tile offset through
+workgroup memory, linebender/vello#1991, which does not touch them).
