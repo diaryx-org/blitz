@@ -62,6 +62,26 @@ const PASS_DOWNSCALE_X: u32 = 9u;
 const PASS_DOWNSCALE_Y: u32 = 10u;
 const PASS_UPSCALE_X: u32 = 11u;
 const PASS_UPSCALE_Y: u32 = 12u;
+// PATCH(diaryx): a 4x5 color matrix, after any other passes of the filter.
+const PASS_COLOR_MATRIX: u32 = 13u;
+
+// PATCH(diaryx): the texel after a filter's own record where its color matrix begins, as five
+// columns: the factors of R, G, B and A, then the offsets. Keep in sync with
+// `COLOR_MATRIX_TEXEL` in vello_gpu/src/filter.rs.
+const COLOR_MATRIX_TEXEL: u32 = 4u;
+
+/// PATCH(diaryx): apply a filter's color matrix to a premultiplied pixel, as `feColorMatrix`
+/// does: to the unpremultiplied color, clamped to [0, 1].
+fn apply_color_matrix(texel_offset: u32, color: vec4<f32>) -> vec4<f32> {
+    let rgb = select(vec3<f32>(0.0), color.rgb / color.a, color.a > 0.0);
+    var out = bitcast<vec4<f32>>(load_filter_texel(texel_offset, COLOR_MATRIX_TEXEL + 4u));
+    out += bitcast<vec4<f32>>(load_filter_texel(texel_offset, COLOR_MATRIX_TEXEL)) * rgb.r;
+    out += bitcast<vec4<f32>>(load_filter_texel(texel_offset, COLOR_MATRIX_TEXEL + 1u)) * rgb.g;
+    out += bitcast<vec4<f32>>(load_filter_texel(texel_offset, COLOR_MATRIX_TEXEL + 2u)) * rgb.b;
+    out += bitcast<vec4<f32>>(load_filter_texel(texel_offset, COLOR_MATRIX_TEXEL + 3u)) * color.a;
+    out = clamp(out, vec4<f32>(0.0), vec4<f32>(1.0));
+    return vec4<f32>(out.rgb * out.a, out.a);
+}
 
 // Keep in sync with FILTER_ATLAS_PADDING in vello_gpu/src/filter.rs.
 const FILTER_ATLAS_PADDING: u32 = 6u;
@@ -74,7 +94,9 @@ const FILTER_ATLAS_PADDING: u32 = 6u;
 //   bit  [13]    = composite_original (only for drop shadows), only read on the CPU side.
 //   bits [14:17] = n_decimations_y (4 bits, only for blur filters), only read on the CPU side.
 //   bits [18:19] = n_linear_taps_y (2 bits, only for blur filters)
-//   bits [20:32] = reserved for future use
+//   bit  [20]    = has_color_matrix (PATCH(diaryx): a color matrix follows the filter's own
+//                  record), only read on the CPU side.
+//   bits [21:32] = reserved for future use
 
 fn load_filter_texel(texel_offset: u32, texel_index: u32) -> vec4<u32> {
     let w = textureDimensions(filter_data).x;
@@ -358,6 +380,9 @@ fn fs_main(
                     dest_origin,
                     vec2<bool>(false, true),
                 );
+        }
+        case PASS_COLOR_MATRIX {
+            return apply_color_matrix(filter_data_offset, sample_source(source_origin, rel_coord));
         }
         // Shouldn't be reached.
         default { return vec4<f32>(0.0); }
