@@ -140,7 +140,7 @@ impl<Rend: WindowRenderer> BlitzApplication<Rend> {
                                 && !window.accessibility_action(request)
                             {
                                 for event in window.accessibility_action_events(request) {
-                                    window.handle_winit_event(event);
+                                    window.handle_winit_event(event_loop, event);
                                 }
                             }
                         }

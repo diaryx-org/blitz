@@ -1204,7 +1204,10 @@ impl ElementCx<'_, '_> {
                     layout.lines(),
                     self.context.dom,
                     transform,
-                    self.scale,
+                    TextPaintOptions {
+                        scale: self.scale,
+                        brush_override: None,
+                    },
                     self.node.id,
                     &mut draw_text_context,
                 );
