@@ -52,7 +52,7 @@ use winit_common::core_foundation::MainRunLoop;
 use winit_common::positioner::place_window;
 use winit_core::cursor::Cursor;
 use winit_core::data_transfer::DataTransferId;
-use winit_core::error::{NotSupportedError, RequestError};
+use winit_core::error::{CreateWindowError, InvalidInput, NotSupportedError, RequestError};
 use winit_core::event::{SurfaceSizeWriter, WindowEvent};
 use winit_core::icon::Icon;
 use winit_core::monitor::{Fullscreen, MonitorHandle as CoreMonitorHandle, MonitorHandleProvider};
@@ -68,10 +68,7 @@ use super::monitor::{self, MonitorHandle, flip_window_screen_coordinates, get_di
 use super::util::cgerr;
 use super::view::WinitView;
 use super::window::{WinitPanel, WinitWindow, window_id};
-use crate::app_state::DragState;
-use crate::dnd::{
-    dnd_action_to_ns_drag_operation, ns_drag_operation_to_dnd_action, preferred_drag_operation,
-};
+use crate::data_transfer::ns_drag_operation_to_dnd_action;
 use crate::{BlurMaterial, OptionAsAlt, WindowAttributesMacOS, WindowExtMacOS};
 
 #[derive(Debug)]
@@ -444,26 +441,15 @@ define_class!(
             let source_operations = sender.draggingSourceOperationMask();
 
             let transfer_id = DataTransferId::from_raw(sender.draggingSequenceNumber() as i64);
-            vars.app_state.pasteboards().insert(transfer_id, &pb, window_id);
-
-            vars.app_state
-                .drag_state()
-                .replace(Some(DragState { id: transfer_id, valid_actions: vec![] }));
+            let data_transfer = vars.app_state.data_transfer();
+            data_transfer.register_drag(transfer_id, &pb, window_id);
 
             self.queue_event(WindowEvent::DragEntered {
                 id: transfer_id,
                 position: Some(position),
             });
 
-            let drag_state = vars.app_state.drag_state().borrow();
-
-            drag_state
-                .as_ref()
-                .and_then(|drag_state| {
-                    preferred_drag_operation(source_operations, &drag_state.valid_actions)
-                })
-                .map(dnd_action_to_ns_drag_operation)
-                .unwrap_or(NSDragOperation::empty())
+            data_transfer.proposed_drag_operation(source_operations)
         }
 
         #[unsafe(method(wantsPeriodicDraggingUpdates))]
@@ -480,9 +466,8 @@ define_class!(
 
             let vars = self.ivars();
 
-            let Some(transfer_id) =
-                vars.app_state.drag_state().borrow().as_ref().map(|state| state.id)
-            else {
+            let data_transfer = vars.app_state.data_transfer();
+            let Some(transfer_id) = data_transfer.current_drag_id() else {
                 return NSDragOperation::empty();
             };
 
@@ -491,14 +476,14 @@ define_class!(
 
             let source_operations = sender.draggingSourceOperationMask();
 
-            vars.app_state.pasteboards().set_pasteboard(transfer_id, &pb);
+            data_transfer.pasteboards().set_pasteboard(transfer_id, &pb);
 
             let dl = sender.draggingLocation();
             let dl = self.view().convertPoint_fromView(dl, None);
             let position =
                 LogicalPosition::<f64>::from((dl.x, dl.y)).to_physical(self.scale_factor());
 
-            let proposed_action = vars.app_state.proposed_drag_action(source_operations);
+            let proposed_action = data_transfer.proposed_drag_action(source_operations);
 
             self.queue_event(WindowEvent::DragPosition {
                 id: transfer_id,
@@ -506,15 +491,7 @@ define_class!(
                 proposed_action,
             });
 
-            let drag_state = vars.app_state.drag_state().borrow();
-
-            drag_state
-                .as_ref()
-                .and_then(|drag_state| {
-                    preferred_drag_operation(source_operations, &drag_state.valid_actions)
-                })
-                .map(dnd_action_to_ns_drag_operation)
-                .unwrap_or(NSDragOperation::empty())
+            data_transfer.proposed_drag_operation(source_operations)
         }
 
         /// Invoked when the image is released
@@ -531,9 +508,8 @@ define_class!(
 
             let vars = self.ivars();
 
-            let Some(transfer_id) =
-                vars.app_state.drag_state().borrow().as_ref().map(|state| state.id)
-            else {
+            let data_transfer = vars.app_state.data_transfer();
+            let Some(transfer_id) = data_transfer.current_drag_id() else {
                 return false.into();
             };
 
@@ -543,14 +519,14 @@ define_class!(
             let source_operations = sender.draggingSourceOperationMask();
             // let operations = ns_drag_operation_to_dnd_actions(source_operations);
 
-            vars.app_state.pasteboards().set_pasteboard(transfer_id, &pb);
+            data_transfer.pasteboards().set_pasteboard(transfer_id, &pb);
 
             let dl = sender.draggingLocation();
             let dl = self.view().convertPoint_fromView(dl, None);
             let position =
                 LogicalPosition::<f64>::from((dl.x, dl.y)).to_physical(self.scale_factor());
 
-            let proposed_action = vars.app_state.proposed_drag_action(source_operations);
+            let proposed_action = data_transfer.proposed_drag_action(source_operations);
 
             self.queue_event(WindowEvent::DragPosition {
                 id: transfer_id,
@@ -559,7 +535,7 @@ define_class!(
             });
 
             // Check again, in case the application updated
-            let proposed_action = vars.app_state.proposed_drag_action(source_operations);
+            let proposed_action = data_transfer.proposed_drag_action(source_operations);
 
             self.queue_event(WindowEvent::DragDropped { id: transfer_id, proposed_action });
 
@@ -575,8 +551,11 @@ define_class!(
             let _entered = debug_span!("concludeDragOperation:").entered();
             let vars = self.ivars();
 
-            vars.app_state.pasteboards().remove_deloaded_pasteboards();
-            vars.app_state.drag_state().take();
+            let data_transfer = vars.app_state.data_transfer();
+            data_transfer.pasteboards().remove_deloaded_pasteboards();
+            if let Some(id) = data_transfer.current_drag_id() {
+                data_transfer.remove_drag(id);
+            }
         }
 
         /// Invoked when the dragging operation is cancelled
@@ -586,9 +565,8 @@ define_class!(
 
             let vars = self.ivars();
 
-            let Some(transfer_id) =
-                vars.app_state.drag_state().borrow().as_ref().map(|state| state.id)
-            else {
+            let data_transfer = vars.app_state.data_transfer();
+            let Some(transfer_id) = data_transfer.current_drag_id() else {
                 return;
             };
 
@@ -597,7 +575,7 @@ define_class!(
                     sender.draggingPasteboard(),
                     MainThreadMarker::new().unwrap(),
                 );
-                vars.app_state.pasteboards().set_pasteboard(transfer_id, &pb);
+                data_transfer.pasteboards().set_pasteboard(transfer_id, &pb);
 
                 let dl = sender.draggingLocation();
                 let dl = self.view().convertPoint_fromView(dl, None);
@@ -605,7 +583,7 @@ define_class!(
                     LogicalPosition::<f64>::from((dl.x, dl.y)).to_physical(self.scale_factor());
 
                 let source_operations = sender.draggingSourceOperationMask();
-                let proposed_action = vars.app_state.proposed_drag_action(source_operations);
+                let proposed_action = data_transfer.proposed_drag_action(source_operations);
 
                 self.queue_event(WindowEvent::DragPosition {
                     id: transfer_id,
@@ -616,7 +594,7 @@ define_class!(
 
             self.queue_event(WindowEvent::DragLeft { id: transfer_id });
 
-            vars.app_state.drag_state().take();
+            data_transfer.remove_drag(transfer_id);
         }
     }
 
@@ -935,7 +913,7 @@ impl WindowDelegate {
         app_state: &Rc<AppState>,
         mut attrs: WindowAttributes,
         mtm: MainThreadMarker,
-    ) -> Result<Retained<Self>, RequestError> {
+    ) -> Result<Retained<Self>, CreateWindowError> {
         let mut macos_attrs = attrs
             .platform
             .take()
@@ -943,7 +921,11 @@ impl WindowDelegate {
             .unwrap_or_default();
 
         let window_type = attrs.window_type();
-        let is_popup = matches!(window_type, WindowType::Popup);
+        let is_popup = match window_type {
+            WindowType::Window => false,
+            WindowType::Popup => true,
+            _ => panic!("Unknown WindowType"),
+        };
         let anchored = is_popup || attrs.positioner.is_some();
         if is_popup {
             // A popup is an undecorated, non-activating panel with no titlebar buttons. Model it
@@ -978,9 +960,7 @@ impl WindowDelegate {
             },
             Some(raw) => panic!("invalid raw window handle {raw:?} on macOS"),
             None if is_popup => {
-                return Err(RequestError::NotSupported(NotSupportedError::new(
-                    "a popup window requires a parent window",
-                )));
+                return Err(InvalidInput::new("a popup window requires a parent window").into());
             },
             None => (),
         }
@@ -1699,8 +1679,9 @@ impl WindowDelegate {
     #[inline]
     pub fn drag_window(&self) -> Result<(), RequestError> {
         let mtm = MainThreadMarker::from(self);
-        let event =
-            NSApplication::sharedApplication(mtm).currentEvent().ok_or(RequestError::Ignored)?;
+        let event = NSApplication::sharedApplication(mtm)
+            .currentEvent()
+            .expect("could not find current event");
         self.window().performWindowDragWithEvent(&event);
         Ok(())
     }
@@ -2128,14 +2109,6 @@ impl WindowDelegate {
             },
             _ => return Err(ImeRequestError::NotSupported),
         };
-
-        // leaf patch: keep the text around the caret for the text input
-        // client's queries (see `WinitView::selected_range`).
-        if self.view().ime_capabilities().unwrap().surrounding_text() {
-            if let Some(text) = request_data.surrounding_text.clone() {
-                self.view().set_ime_surrounding_text(Some(text));
-            }
-        }
 
         if let Some((spot, size)) = request_data.cursor_area {
             if self.view().ime_capabilities().unwrap().cursor_area() {

@@ -18,12 +18,13 @@ use objc2_foundation::{
     NSNotFound, NSObject, NSPoint, NSRange, NSRect, NSSize, NSString, NSUInteger,
 };
 use tracing::{debug_span, trace_span};
+use winit_common::text::utf16_to_utf8_offset;
 use winit_core::event::{
     DeviceEvent, ElementState, Ime, KeyEvent, Modifiers, MouseButton, MouseScrollDelta,
-    PointerKind, PointerSource, TouchPhase, WindowEvent,
+    PointerKind, PointerSource, ScrollSource, TouchPhase, WindowEvent,
 };
 use winit_core::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey};
-use winit_core::window::{ImeCapabilities, ImeSurroundingText};
+use winit_core::window::ImeCapabilities;
 
 use super::app_state::AppState;
 use super::cursor::{default_cursor, invisible_cursor};
@@ -148,30 +149,6 @@ pub struct ViewState {
 
     /// The state of the `Option` as `Alt`.
     option_as_alt: Cell<OptionAsAlt>,
-
-    // leaf patch: the text around the caret, as the application last reported
-    // it with `ImeRequestData::with_surrounding_text`. What `selectedRange` and
-    // `attributedSubstringForProposedRange:` answer from, and what a
-    // `replacementRange` is resolved against — without it the input system
-    // cannot see the character before the caret, so press-and-hold never
-    // opens its accent menu.
-    surrounding: RefCell<Option<ImeSurroundingText>>,
-    /// leaf patch: inside `keyDown:`'s `interpretKeyEvents:`, so `insertText:`
-    /// can tell a keystroke's own text (which `KeyboardInput` carries) from
-    /// text inserted with no key at all — the emoji picker, dictation.
-    in_key_down: Cell<bool>,
-    /// leaf patch: whether `interpretKeyEvents:` reached the client at all —
-    /// inserted, marked or commanded. A key repeat the input system swallowed
-    /// without any of those is press-and-hold holding the key, not typing.
-    text_activity: Cell<bool>,
-    /// leaf patch: press-and-hold's accent menu is up — a repeat was
-    /// swallowed and nothing has been inserted since. The key that picks an
-    /// accent (a digit, an arrow, Return) reaches none of the client's
-    /// methods while it is pressed: the menu inserts its choice *after*
-    /// `keyDown:` returns, so without this the digit was forwarded as typing
-    /// and the accent's `DeleteSurrounding` then took the digit, not the
-    /// letter.
-    accent_menu: Cell<bool>,
 }
 
 define_class!(
@@ -280,13 +257,6 @@ define_class!(
         #[unsafe(method(selectedRange))]
         fn selected_range(&self) -> NSRange {
             let _entered = debug_span!("selectedRange").entered();
-            // leaf patch: answer from the surrounding text when the
-            // application reported it.
-            if let Some(s) = &*self.ivars().surrounding.borrow() {
-                let (lo, hi) = (s.cursor().min(s.anchor()), s.cursor().max(s.anchor()));
-                let start = utf16_len(&s.text()[..lo]);
-                return NSRange::new(start, utf16_len(&s.text()[lo..hi]));
-            }
             // Documented to return `{NSNotFound, 0}` if there is no selection.
             NSRange::new(NSNotFound as NSUInteger, 0)
         }
@@ -296,16 +266,10 @@ define_class!(
             &self,
             string: &NSObject,
             selected_range: NSRange,
-            replacement_range: NSRange,
+            _replacement_range: NSRange,
         ) {
+            // TODO: Use _replacement_range, requires changing the event to report surrounding text.
             let _entered = debug_span!("setMarkedText:selectedRange:replacementRange:").entered();
-            self.ivars().text_activity.set(true);
-            // leaf patch: marking text that is already in the document —
-            // press-and-hold marks the character it is offering accents for —
-            // takes that text out first, so the preedit stands in its place.
-            if !self.hasMarkedText() {
-                self.delete_replaced(replacement_range);
-            }
 
             let (marked_text, string) = if let Some(string) =
                 string.downcast_ref::<NSAttributedString>()
@@ -385,13 +349,12 @@ define_class!(
         #[unsafe(method_id(attributedSubstringForProposedRange:actualRange:))]
         fn attributed_substring_for_proposed_range(
             &self,
-            range: NSRange,
-            actual_range: *mut NSRange,
+            _range: NSRange,
+            _actual_range: *mut NSRange,
         ) -> Option<Retained<NSAttributedString>> {
             let _entered =
                 trace_span!("attributedSubstringForProposedRange:actualRange:").entered();
-            // leaf patch: the surrounding text the application reported.
-            self.surrounding_substring(range, actual_range)
+            None
         }
 
         #[unsafe(method(characterIndexForPoint:))]
@@ -420,10 +383,9 @@ define_class!(
         }
 
         #[unsafe(method(insertText:replacementRange:))]
-        fn insert_text(&self, string: &NSObject, replacement_range: NSRange) {
+        fn insert_text(&self, string: &NSObject, _replacement_range: NSRange) {
+            // TODO: Use _replacement_range, requires changing the event to report surrounding text.
             let _entered = debug_span!("insertText:replacementRange:").entered();
-            self.ivars().text_activity.set(true);
-            self.ivars().accent_menu.set(false);
 
             let string = if let Some(string) = string.downcast_ref::<NSAttributedString>() {
                 string.string().to_string()
@@ -438,20 +400,6 @@ define_class!(
             let has_marked = self.hasMarkedText();
             let pending_commit = self.ivars().pending_commit.get();
             let ime_enabled = self.is_ime_enabled();
-            leaf_trace(|| {
-                format!(
-                    "winit insertText {string:?} replacement={:?} in_key_down={} state {:?} \
-                     marked={has_marked} pending_commit={pending_commit}",
-                    (replacement_range.location, replacement_range.length),
-                    self.ivars().in_key_down.get(),
-                    self.ivars().ime_state.get(),
-                )
-            });
-
-            // Clear preedit if there is marked text.
-            if has_marked {
-                self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
-            }
 
             // Only commit via IME if there was a real composition session.
             // Some IMEs send insertText for all typing (e.g. spaces, English chars)
@@ -460,30 +408,8 @@ define_class!(
                 self.ivars().pending_commit.set(false);
                 self.queue_event(WindowEvent::Ime(Ime::Commit(string)));
                 self.ivars().ime_state.set(ImeState::Committed);
-            } else if !is_control && self.delete_replaced(replacement_range) {
-                // leaf patch: text that replaces text already in the document —
-                // press-and-hold's accent, chosen with a click or a number key.
-                // The replaced text went as `DeleteSurrounding`; this is its
-                // replacement.
-                self.queue_ime_enabled();
-                self.queue_event(WindowEvent::Ime(Ime::Commit(string)));
-                // `Committed` tells `keyDown:` that the key it is handling was
-                // the input method's, not typing — true only when this
-                // insertion happened *during* a keypress. The accent menu
-                // inserts after the key that picked from it has returned, so
-                // there `Committed` was left for the next key, which then
-                // vanished: the first letter typed after an accent, or the
-                // ⌘Z meant to undo it.
-                if self.ivars().in_key_down.get() {
-                    self.ivars().ime_state.set(ImeState::Committed);
-                }
-            } else if !is_control && !self.ivars().in_key_down.get() {
-                // leaf patch: text with no keystroke behind it — the emoji and
-                // symbols picker, dictation, a service. No `KeyboardInput`
-                // will carry it, so this is the only way it reaches the app.
-                // Not `Committed`: that would swallow the next real key.
-                self.queue_ime_enabled();
-                self.queue_event(WindowEvent::Ime(Ime::Commit(string)));
+            } else if has_marked {
+                self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
             }
         }
 
@@ -502,7 +428,6 @@ define_class!(
             }
 
             self.ivars().forward_key_to_app.set(true);
-            self.ivars().text_activity.set(true);
 
             if self.hasMarkedText() && self.ivars().ime_state.get() == ImeState::Preedit {
                 // Leave preedit so that we also report the key-up for this key.
@@ -554,12 +479,9 @@ define_class!(
             // we must send the `KeyboardInput` event during IME if it triggered
             // `doCommandBySelector`. (doCommandBySelector means that the keyboard input
             // is not handled by IME and should be handled by the application)
-            self.ivars().text_activity.set(false);
             if self.ivars().ime_capabilities.get().is_some() {
                 let events_for_nsview = NSArray::from_slice(&[&*event]);
-                self.ivars().in_key_down.set(true);
                 self.interpretKeyEvents(&events_for_nsview);
-                self.ivars().in_key_down.set(false);
 
                 // If the text was committed we must treat the next keyboard event as IME related.
                 if self.ivars().ime_state.get() == ImeState::Committed {
@@ -581,42 +503,7 @@ define_class!(
                 _ => old_ime_state != self.ivars().ime_state.get(),
             };
 
-            // leaf patch: a repeat the input system took without inserting,
-            // marking or commanding anything is press-and-hold holding the
-            // key while its accent menu is up — forwarding it would type the
-            // letter over and over underneath the menu.
-            let ime_capable = self.ivars().ime_capabilities.get().is_some();
-            let quiet = ime_capable && !self.ivars().text_activity.get();
-            let swallowed_repeat = event.isARepeat() && quiet;
-            if swallowed_repeat {
-                self.ivars().accent_menu.set(true);
-            }
-            // While the accent menu is up, a key that reached nothing is the
-            // menu's: choosing, moving, or dismissing it. Any key the input
-            // system does pass on (typing on past the menu) ends it.
-            let for_the_menu = self.ivars().accent_menu.get() && quiet;
-            if !quiet {
-                self.ivars().accent_menu.set(false);
-            }
-
-            let forward = (!had_ime_input || self.ivars().forward_key_to_app.get())
-                && !swallowed_repeat
-                && !for_the_menu;
-            leaf_trace(|| {
-                format!(
-                    "winit keyDown {:?} repeat={} state {:?}->{:?} activity={} menu={} \
-                     had_ime_input={} forward_key={} => forward={forward}",
-                    event.characters().map(|c| c.to_string()),
-                    event.isARepeat(),
-                    old_ime_state,
-                    self.ivars().ime_state.get(),
-                    self.ivars().text_activity.get(),
-                    self.ivars().accent_menu.get(),
-                    had_ime_input,
-                    self.ivars().forward_key_to_app.get(),
-                )
-            });
-            if forward {
+            if !had_ime_input || self.ivars().forward_key_to_app.get() {
                 let key_event = create_key_event(&event, true, event.isARepeat());
                 self.queue_event(WindowEvent::KeyboardInput {
                     device_id: None,
@@ -707,6 +594,9 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             let _entered = debug_span!("mouseDown:").entered();
+            if self.handle_event(event) {
+                return;
+            }
             self.mouse_motion(event);
             self.mouse_click(event, ElementState::Pressed);
         }
@@ -714,6 +604,9 @@ define_class!(
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
             let _entered = debug_span!("mouseUp:").entered();
+            if self.handle_event(event) {
+                return;
+            }
             self.mouse_motion(event);
             self.mouse_click(event, ElementState::Released);
         }
@@ -721,6 +614,9 @@ define_class!(
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, event: &NSEvent) {
             let _entered = debug_span!("rightMouseDown:").entered();
+            if self.handle_event(event) {
+                return;
+            }
             self.mouse_motion(event);
             self.mouse_click(event, ElementState::Pressed);
         }
@@ -728,6 +624,9 @@ define_class!(
         #[unsafe(method(rightMouseUp:))]
         fn right_mouse_up(&self, event: &NSEvent) {
             let _entered = debug_span!("rightMouseUp:").entered();
+            if self.handle_event(event) {
+                return;
+            }
             self.mouse_motion(event);
             self.mouse_click(event, ElementState::Released);
         }
@@ -735,6 +634,9 @@ define_class!(
         #[unsafe(method(otherMouseDown:))]
         fn other_mouse_down(&self, event: &NSEvent) {
             let _entered = debug_span!("otherMouseDown:").entered();
+            if self.handle_event(event) {
+                return;
+            }
             self.mouse_motion(event);
             self.mouse_click(event, ElementState::Pressed);
         }
@@ -742,6 +644,9 @@ define_class!(
         #[unsafe(method(otherMouseUp:))]
         fn other_mouse_up(&self, event: &NSEvent) {
             let _entered = debug_span!("otherMouseUp:").entered();
+            if self.handle_event(event) {
+                return;
+            }
             self.mouse_motion(event);
             self.mouse_click(event, ElementState::Released);
         }
@@ -749,24 +654,36 @@ define_class!(
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
             let _entered = debug_span!("mouseMoved:").entered();
+            if self.handle_event(event) {
+                return;
+            }
             self.mouse_motion(event);
         }
 
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, event: &NSEvent) {
             let _entered = debug_span!("mouseDragged:").entered();
+            if self.handle_event(event) {
+                return;
+            }
             self.mouse_motion(event);
         }
 
         #[unsafe(method(rightMouseDragged:))]
         fn right_mouse_dragged(&self, event: &NSEvent) {
             let _entered = debug_span!("rightMouseDragged:").entered();
+            if self.handle_event(event) {
+                return;
+            }
             self.mouse_motion(event);
         }
 
         #[unsafe(method(otherMouseDragged:))]
         fn other_mouse_dragged(&self, event: &NSEvent) {
             let _entered = debug_span!("otherMouseDragged:").entered();
+            if self.handle_event(event) {
+                return;
+            }
             self.mouse_motion(event);
         }
 
@@ -818,15 +735,26 @@ define_class!(
             // be mutually exclusive anyhow, which is why the API is rather incoherent). If no
             // momentum phase is recorded (or rather, the started/ended cases of the
             // momentum phase) then we report the touch phase.
+            let momentum_phase = event.momentumPhase();
+            let touch_phase = event.phase();
             #[allow(non_upper_case_globals)]
-            let phase = match event.momentumPhase() {
+            let phase = match momentum_phase {
                 NSEventPhase::MayBegin | NSEventPhase::Began => TouchPhase::Started,
                 NSEventPhase::Ended | NSEventPhase::Cancelled => TouchPhase::Ended,
-                _ => match event.phase() {
+                _ => match touch_phase {
                     NSEventPhase::MayBegin | NSEventPhase::Began => TouchPhase::Started,
                     NSEventPhase::Ended | NSEventPhase::Cancelled => TouchPhase::Ended,
                     _ => TouchPhase::Moved,
                 },
+            };
+
+            // Mouse wheels have neither phase. Trackpads have one of them.
+            let source = if momentum_phase != NSEventPhase::None {
+                ScrollSource::Momentum
+            } else if touch_phase != NSEventPhase::None {
+                ScrollSource::Finger
+            } else {
+                ScrollSource::Wheel
             };
 
             self.update_modifiers(event, false);
@@ -834,7 +762,7 @@ define_class!(
             self.ivars().app_state.maybe_queue_with_handler(move |app, event_loop| {
                 app.device_event(event_loop, None, DeviceEvent::MouseWheel { delta })
             });
-            self.queue_event(WindowEvent::MouseWheel { device_id: None, delta, phase });
+            self.queue_event(WindowEvent::MouseWheel { device_id: None, delta, phase, source });
         }
 
         #[unsafe(method(magnifyWithEvent:))]
@@ -950,10 +878,6 @@ impl WinitView {
             marked_text: Default::default(),
             next_click_is_activation: Default::default(),
             option_as_alt: Cell::new(option_as_alt),
-            surrounding: Default::default(),
-            in_key_down: Default::default(),
-            text_activity: Default::default(),
-            accent_menu: Default::default(),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
         *this.ivars().input_source.borrow_mut() = this.current_input_source();
@@ -1108,6 +1032,14 @@ impl WinitView {
         self.ivars().pending_commit.set(false);
     }
     pub(super) fn disable_ime(&self) {
+        // Tell the input method to drop any composition in progress. Otherwise it keeps the
+        // marked text and continues composing it once IME is enabled again (e.g. when focus
+        // returns to a text input), even though the application has already ended it.
+        if self.ivars().marked_text.borrow().length() > 0 {
+            if let Some(input_context) = self.inputContext() {
+                input_context.discardMarkedText();
+            }
+        }
         // see above
         self.ivars().ime_capabilities.set(None);
         if self.ivars().ime_state.get() != ImeState::Disabled {
@@ -1122,67 +1054,6 @@ impl WinitView {
 
     pub(super) fn ime_capabilities(&self) -> Option<ImeCapabilities> {
         self.ivars().ime_capabilities.get()
-    }
-
-    /// leaf patch: `attributedSubstringForProposedRange:actualRange:` over the
-    /// surrounding text the application reported.
-    fn surrounding_substring(
-        &self,
-        range: NSRange,
-        actual_range: *mut NSRange,
-    ) -> Option<Retained<NSAttributedString>> {
-        let surrounding = self.ivars().surrounding.borrow();
-        let text = surrounding.as_ref()?.text();
-        let len = utf16_len(text);
-        if range.location > len {
-            return None;
-        }
-        let end = range.end().min(len);
-        let lo = utf16_to_utf8_offset(text, range.location);
-        let hi = utf16_to_utf8_offset(text, end);
-        if !actual_range.is_null() {
-            // SAFETY: AppKit passes either null or a valid out-pointer.
-            unsafe { *actual_range = NSRange::new(range.location, end - range.location) };
-        }
-        Some(NSAttributedString::from_nsstring(&NSString::from_str(&text[lo..hi])))
-    }
-
-    /// leaf patch: the text around the caret, from the application.
-    pub(super) fn set_ime_surrounding_text(&self, text: Option<ImeSurroundingText>) {
-        *self.ivars().surrounding.borrow_mut() = text;
-    }
-
-    /// leaf patch: `Ime::Enabled` if the application has not been told yet,
-    /// as the event's docs promise before any `Commit`.
-    fn queue_ime_enabled(&self) {
-        if self.ivars().ime_state.get() == ImeState::Disabled {
-            *self.ivars().input_source.borrow_mut() = self.current_input_source();
-            self.queue_event(WindowEvent::Ime(Ime::Enabled));
-            self.ivars().ime_state.set(ImeState::Ground);
-        }
-    }
-
-    /// leaf patch: resolve a `replacementRange` against the surrounding text
-    /// and ask the application to delete it, as `Ime::DeleteSurrounding`
-    /// relative to the caret. Returns whether there was anything to delete.
-    fn delete_replaced(&self, range: NSRange) -> bool {
-        if range.location == NSNotFound as NSUInteger || range.length == 0 {
-            return false;
-        }
-        let deleted = {
-            let surrounding = self.ivars().surrounding.borrow();
-            let Some(s) = surrounding.as_ref() else { return false };
-            let lo = utf16_to_utf8_offset(s.text(), range.location);
-            let hi = utf16_to_utf8_offset(s.text(), range.end());
-            let cursor = s.cursor().min(s.anchor());
-            (lo < hi).then(|| (cursor.saturating_sub(lo), hi.saturating_sub(cursor.max(lo))))
-        };
-        let Some((before_bytes, after_bytes)) = deleted else { return false };
-        self.queue_ime_enabled();
-        self.queue_event(WindowEvent::Ime(Ime::DeleteSurrounding { before_bytes, after_bytes }));
-        // The text it described is gone; the application reports anew.
-        *self.ivars().surrounding.borrow_mut() = None;
-        true
     }
 
     pub(super) fn set_ime_cursor_area(&self, position: NSPoint, size: NSSize) {
@@ -1357,6 +1228,11 @@ impl WinitView {
             .is_some()
     }
 
+    /// Returns true iff the event was consumed by the input context.
+    fn handle_event(&self, event: &NSEvent) -> bool {
+        self.inputContext().map(|input_context| input_context.handleEvent(event)).unwrap_or(false)
+    }
+
     fn mouse_click(&self, event: &NSEvent, button_state: ElementState) {
         let position = self.mouse_view_point(event).to_physical(self.scale_factor());
         let button = mouse_button(event);
@@ -1463,109 +1339,5 @@ fn replace_event(event: &NSEvent, option_as_alt: OptionAsAlt) -> Retained<NSEven
             .unwrap()
     } else {
         event.copy()
-    }
-}
-
-/// Convert a UTF-16 code unit offset into the corresponding UTF-8 byte offset within `s`.
-///
-/// IMEs are not required to send well-formed offsets, so this is defensive: an offset that
-/// would split a surrogate pair is snapped down to the start of that character, and an
-/// out-of-bounds offset is clamped to the end of the string (e.g. native Pinyin sends
-/// out-of-bounds indices, see <https://github.com/alacritty/alacritty/issues/8791>).
-///
-/// The mapping is monotone non-decreasing, so applying it to the location and end of an
-/// `NSRange` (where `location <= end`) can never produce an inverted byte range.
-/// leaf patch: with `LEAF_TRACE` set, say on stderr what the text input
-/// client decided — the editor's own trace, one layer down.
-fn leaf_trace(line: impl FnOnce() -> String) {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("LEAF_TRACE").is_some()) {
-        eprintln!("{}", line());
-    }
-}
-
-/// leaf patch: a string's length in UTF-16 code units, AppKit's unit.
-fn utf16_len(s: &str) -> usize {
-    s.encode_utf16().count()
-}
-
-fn utf16_to_utf8_offset(s: &str, utf16_offset: usize) -> usize {
-    let mut utf16_pos = 0;
-    for (utf8_pos, ch) in s.char_indices() {
-        if utf16_pos >= utf16_offset {
-            return utf8_pos;
-        }
-        utf16_pos += ch.len_utf16();
-        // The target offset lands strictly inside this character's UTF-16 representation,
-        // i.e. it splits a surrogate pair: snap down to the character boundary.
-        if utf16_pos > utf16_offset {
-            return utf8_pos;
-        }
-    }
-    s.len()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Apply the UTF-16 -> UTF-8 conversion to both ends of a `selectedRange {loc, len}`,
-    /// mirroring what `set_marked_text` does for the emitted `Ime::Preedit` cursor range.
-    fn convert(s: &str, loc: usize, len: usize) -> (usize, usize) {
-        (utf16_to_utf8_offset(s, loc), utf16_to_utf8_offset(s, loc + len))
-    }
-
-    #[test]
-    fn mid_surrogate_offset_snaps_down() {
-        // "😀a": 😀 is one char = 2 UTF-16 units = 4 UTF-8 bytes; offset 1 is mid-pair.
-        assert_eq!(utf16_to_utf8_offset("\u{1F600}a", 1), 0);
-        // Offset 2 is the boundary just after the pair.
-        assert_eq!(utf16_to_utf8_offset("\u{1F600}a", 2), 4);
-    }
-
-    #[test]
-    fn no_longer_inverted() {
-        // "a😀b" with selectedRange {1,1}: previously emitted (1, 0) -- lower > upper, a
-        // slice-panic vector. The boundary-snapping conversion keeps lower <= upper.
-        assert_eq!(convert("a\u{1F600}b", 1, 1), (1, 1));
-    }
-
-    #[test]
-    fn prefix_preserved_on_mid_pair_collapse() {
-        // "a😀b" with selectedRange {2,0}: previously collapsed to (0, 0), discarding the
-        // valid "a" prefix; now snaps to the char boundary after "a".
-        assert_eq!(convert("a\u{1F600}b", 2, 0), (1, 1));
-    }
-
-    #[test]
-    fn out_of_bounds_clamps_to_len() {
-        // Subsumes the #4494 `.min(len)` clamp: an out-of-bounds offset maps to the string
-        // length instead of triggering an NSRangeException.
-        assert_eq!(convert("\u{1F600}a", 99, 0), (5, 5));
-    }
-
-    #[test]
-    fn well_formed_inputs_are_identity() {
-        // The common case (well-formed boundary indices) must be byte-for-byte unchanged.
-        assert_eq!(convert("a\u{1F600}b", 3, 0), (5, 5));
-        assert_eq!(convert("a\u{1F600}b", 4, 0), (6, 6));
-        // BMP multi-byte (Japanese): each char is 1 UTF-16 unit and 3 UTF-8 bytes.
-        assert_eq!(convert("\u{3053}\u{3093}", 1, 1), (3, 6));
-    }
-
-    #[test]
-    fn monotone_non_decreasing() {
-        // Sweep every UTF-16 offset (including out-of-bounds) over a string mixing BMP and
-        // non-BMP characters and assert the conversion never goes backwards, which is what
-        // guarantees `lower <= upper` for any `NSRange`.
-        let s = "a\u{1F600}b\u{3053}\u{1F4A9}c";
-        let mut prev = 0;
-        for off in 0..=20 {
-            let cur = utf16_to_utf8_offset(s, off);
-            assert!(cur >= prev, "non-monotone at offset {off}: {cur} < {prev}");
-            assert!(cur <= s.len(), "offset {off} mapped past end: {cur} > {}", s.len());
-            prev = cur;
-        }
     }
 }
