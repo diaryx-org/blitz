@@ -8,7 +8,7 @@ use dpi::{
 };
 use web_sys::HtmlCanvasElement;
 use winit_core::cursor::Cursor;
-use winit_core::error::{NotSupportedError, RequestError};
+use winit_core::error::{CreateWindowError, NotSupportedError, RequestError};
 use winit_core::icon::Icon;
 use winit_core::monitor::{Fullscreen, MonitorHandle as CoremMonitorHandle};
 use winit_core::window::{
@@ -45,11 +45,11 @@ impl Window {
     pub(crate) fn new(
         target: &ActiveEventLoop,
         attr: WindowAttributes,
-    ) -> Result<Self, RequestError> {
-        if attr.window_type() == WindowType::Popup {
-            return Err(RequestError::NotSupported(NotSupportedError::new(
-                "Popups are not implemented for Web",
-            )));
+    ) -> Result<Self, CreateWindowError> {
+        match attr.window_type() {
+            WindowType::Window => (),
+            WindowType::Popup => return Err(CreateWindowError::PopupNotSupported),
+            _ => panic!("Unknown WindowType"),
         }
 
         let id = target.generate_id();
@@ -314,16 +314,12 @@ impl RootWindow for Window {
         // Currently an intentional no-op
     }
 
-    // leaf patch: the input method (`web_sys/ime.rs`), where upstream has none.
     fn ime_capabilities(&self) -> Option<winit_core::window::ImeCapabilities> {
-        self.inner.queue(|inner| inner.canvas.ime.capabilities())
+        None
     }
 
-    fn request_ime_update(
-        &self,
-        request: winit_core::window::ImeRequest,
-    ) -> Result<(), ImeRequestError> {
-        self.inner.queue(move |inner| inner.canvas.ime.request(request))
+    fn request_ime_update(&self, _: winit_core::window::ImeRequest) -> Result<(), ImeRequestError> {
+        Err(ImeRequestError::NotSupported)
     }
 
     fn focus_window(&self) {

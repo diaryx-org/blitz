@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.86"
 name = "winit-web"
-version = "0.31.0-beta.3"
+version = "0.31.0-beta.4"
 build = false
 include = [
     "/src",
@@ -110,11 +110,6 @@ features = [
     "HtmlElement",
     "HtmlHtmlElement",
     "HtmlImageElement",
-    # leaf patch: the IME's textarea (`src/web_sys/ime.rs`).
-    "HtmlTextAreaElement",
-    "InputEvent",
-    "CompositionEvent",
-    "FocusOptions",
     "ImageBitmap",
     "ImageBitmapOptions",
     "ImageBitmapRenderingContext",
@@ -151,7 +146,7 @@ features = [
 package = "web-sys"
 
 [dependencies.winit-core]
-version = "=0.31.0-beta.3"
+version = "=0.31.0-beta.4"
 
 [target.'cfg(target_feature = "atomics")'.dependencies.atomic-waker]
 version = "1"

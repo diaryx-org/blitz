@@ -7,8 +7,8 @@ use std::sync::Arc;
 use web_sys::Element;
 use winit_core::application::ApplicationHandler;
 use winit_core::cursor::{CustomCursor as CoreCustomCursor, CustomCursorSource};
-use winit_core::error::{NotSupportedError, RequestError};
-use winit_core::event::{ElementState, KeyEvent, TouchPhase, WindowEvent};
+use winit_core::error::{CreateWindowError, CustomCursorError, NotSupportedError};
+use winit_core::event::{ElementState, KeyEvent, ScrollSource, TouchPhase, WindowEvent};
 use winit_core::event_loop::{
     ActiveEventLoop as RootActiveEventLoop, ControlFlow, DeviceEvents,
     EventLoopProxy as RootEventLoopProxy, OwnedDisplayHandle as CoreOwnedDisplayHandle,
@@ -70,14 +70,6 @@ impl ActiveEventLoop {
 
     pub fn register(&self, canvas: &Rc<backend::Canvas>, window_id: WindowId) {
         let canvas_clone = canvas.clone();
-
-        // leaf patch: the IME's events go to this window.
-        let runner = self.runner.clone();
-        canvas.ime.set_sink(Rc::new(move |events: Vec<WindowEvent>| {
-            runner.send_events(
-                events.into_iter().map(|event| Event::WindowEvent { window_id, event }),
-            )
-        }));
 
         canvas.on_touch_start();
 
@@ -386,6 +378,7 @@ impl ActiveEventLoop {
                         device_id: None,
                         delta,
                         phase: TouchPhase::Moved,
+                        source: ScrollSource::Unknown,
                     },
                 },
             )));
@@ -501,7 +494,7 @@ impl RootActiveEventLoop for ActiveEventLoop {
     fn create_window(
         &self,
         window_attributes: winit_core::window::WindowAttributes,
-    ) -> Result<Box<dyn winit_core::window::Window>, RequestError> {
+    ) -> Result<Box<dyn winit_core::window::Window>, CreateWindowError> {
         let window = Window::new(self, window_attributes)?;
         Ok(Box::new(window))
     }
@@ -509,7 +502,7 @@ impl RootActiveEventLoop for ActiveEventLoop {
     fn create_custom_cursor(
         &self,
         source: CustomCursorSource,
-    ) -> Result<CoreCustomCursor, RequestError> {
+    ) -> Result<CoreCustomCursor, CustomCursorError> {
         Ok(CoreCustomCursor(Arc::new(CustomCursor::new(self, source))))
     }
 
