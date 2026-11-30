@@ -8,8 +8,9 @@ use std::str::FromStr;
 
 use blitz_dom::BaseDocument;
 use blitz_traits::events::{
-    BlitzKeyEvent, BlitzPointerEvent, BlitzPointerId, BlitzWheelDelta, BlitzWheelEvent, KeyState,
-    MouseEventButton, MouseEventButtons, PointerCoords, UiEvent,
+    BlitzKeyEvent, BlitzPointerEvent, BlitzPointerId, BlitzWheelDelta, BlitzWheelEvent,
+    BlitzWheelPhase, BlitzWheelSource, KeyState, MouseEventButton, MouseEventButtons,
+    PointerCoords, UiEvent,
 };
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -164,6 +165,9 @@ pub fn mouse(doc: &BaseDocument, me: &MouseEvent, m: Metrics, x_shift: f32) -> O
     let wheel = |dx: f32, dy: f32| {
         Some(UiEvent::Wheel(BlitzWheelEvent {
             delta: BlitzWheelDelta::Pixels(dx as f64, dy as f64),
+            // A terminal reports a wheel's notches, with no gesture around them.
+            phase: BlitzWheelPhase::Moved,
+            source: BlitzWheelSource::Wheel,
             coords,
             buttons: MouseEventButtons::None,
             mods,
@@ -193,7 +197,7 @@ pub fn mouse(doc: &BaseDocument, me: &MouseEvent, m: Metrics, x_shift: f32) -> O
         _ => MouseEventButtons::None,
     };
     let event = BlitzPointerEvent {
-        id: BlitzPointerId::Mouse,
+        id: BlitzPointerId::MOUSE,
         is_primary: true,
         coords,
         button,

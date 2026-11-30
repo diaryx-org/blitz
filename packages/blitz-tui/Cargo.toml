@@ -32,7 +32,7 @@ taffy = { workspace = true }
 # Linebender dependencies
 parley = { workspace = true }
 usvg = { workspace = true, optional = true }
-resvg = { version = "0.48.1", default-features = false, optional = true }
+resvg = { version = "0.50.0", default-features = false, optional = true }
 
 # The terminal: crossterm for input and raw mode, ratatui for the cell
 # buffer and its diff, ratatui-image for pictures (kitty, iTerm2, sixel or

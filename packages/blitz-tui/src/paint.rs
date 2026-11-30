@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 
-use blitz_dom::{BaseDocument, Node, NodeData, NodeId};
+use blitz_dom::{BaseDocument, CopyStyleGetters, Node, NodeData, NodeId};
 use parley::PositionedLayoutItem;
 use style::color::AbsoluteColor;
 use style::computed_values::visibility::T as Visibility;
@@ -393,7 +393,7 @@ fn page_colors(doc: &BaseDocument) -> (Rgb, Rgb) {
         if let Some(s) = node.primary_styles() {
             let cc = s.clone_color();
             fg = rgb(&cc).0;
-            let (b, a) = rgb(&s.clone_background_color().resolve_to_absolute(&cc));
+            let (b, a) = rgb(&s.get_background_color().resolve_to_absolute(&cc));
             if a > 0.5 {
                 bg = b;
             }
@@ -648,7 +648,7 @@ impl Painter<'_> {
     /// Fill the cells whose centres `area` covers.
     fn background(&mut self, styles: &ComputedValues, area: Rect) {
         let cc = styles.clone_color();
-        let (c, a) = rgb(&styles.clone_background_color().resolve_to_absolute(&cc));
+        let (c, a) = rgb(&styles.get_background_color().resolve_to_absolute(&cc));
         if a < 0.05 {
             return;
         }
@@ -889,7 +889,7 @@ impl Painter<'_> {
                 };
                 let cc = st.clone_color();
                 let (fg, fa) = rgb(&cc);
-                let (bg, ba) = rgb(&st.clone_background_color().resolve_to_absolute(&cc));
+                let (bg, ba) = rgb(&st.get_background_color().resolve_to_absolute(&cc));
                 let bold = st.get_font().font_weight.value() >= 600.0;
                 let italic = st.get_font().font_style != style::values::computed::FontStyle::NORMAL;
                 let underline = st
