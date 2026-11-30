@@ -154,7 +154,11 @@ impl BaseDocument {
                 DomEventData::Input(data.clone()),
                 EventDispatchSource::UserAgent,
             ),
-            DomEvent::new(node_id, DomEventData::Change(data), EventDispatchSource::UserAgent),
+            DomEvent::new(
+                node_id,
+                DomEventData::Change(data),
+                EventDispatchSource::UserAgent,
+            ),
         ]
     }
 }

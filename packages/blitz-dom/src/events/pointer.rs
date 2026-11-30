@@ -661,7 +661,13 @@ pub(crate) fn handle_click(doc: &mut BaseDocument, target: NodeId, event: &Blitz
                         node.mark_ancestors_dirty();
                     });
                     let value = is_checked.to_string();
-                    doc.queue_ua_event(node_id, DomEventData::Input(BlitzInputEvent { value, files: Vec::new() }));
+                    doc.queue_ua_event(
+                        node_id,
+                        DomEventData::Input(BlitzInputEvent {
+                            value,
+                            files: Vec::new(),
+                        }),
+                    );
                     doc.set_focus_to(node_id);
                     break 'matched true;
                 }
@@ -679,7 +685,13 @@ pub(crate) fn handle_click(doc: &mut BaseDocument, target: NodeId, event: &Blitz
 
                     // TODO: make input event conditional on value actually changing
                     let value = String::from("true");
-                    doc.queue_ua_event(node_id, DomEventData::Input(BlitzInputEvent { value, files: Vec::new() }));
+                    doc.queue_ua_event(
+                        node_id,
+                        DomEventData::Input(BlitzInputEvent {
+                            value,
+                            files: Vec::new(),
+                        }),
+                    );
 
                     doc.set_focus_to(node_id);
 

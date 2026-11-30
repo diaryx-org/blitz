@@ -7,8 +7,8 @@
 
 use blitz_dom::DocumentConfig;
 use dioxus::prelude::*;
-use dioxus_vdom::VirtualDom;
 use dioxus_native_dom::DioxusDocument;
+use dioxus_vdom::VirtualDom;
 
 fn app() -> Element {
     let mut count = use_signal(|| 0);
