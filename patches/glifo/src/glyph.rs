@@ -108,13 +108,15 @@ pub enum GlyphSkipReason {
 /// Synthetic embolden settings for a glyph run.
 #[derive(Clone, Copy, Debug)]
 pub struct FontEmbolden {
-    /// Synthetic embolden amount.
+    /// Synthetic embolden amount per side, in pixels at the run's font size.
+    ///
+    /// Like the glyph outlines, the amount is scaled by the run transform.
     pub amount: Diagonal2,
     /// Join style used when expanding outlines.
     pub join: Join,
     /// Miter limit used when expanding outlines.
     pub miter_limit: f64,
-    /// Tolerance used when expanding outlines.
+    /// Tolerance used when expanding outlines, in the same units as `amount`.
     pub tolerance: f64,
 }
 
@@ -450,7 +452,7 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
         let PreparedGlyphRun {
             draw_props,
             scene_paint_transform,
-            run_size: _,
+            run_size,
             font_info,
             font_embolden,
             normalized_coords,
@@ -464,10 +466,6 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
             .atlas_cacher
             .config()
             .is_some_and(|config| draw_props.font_size <= config.max_cached_font_size);
-        // PATCH(diaryx): a bitmap is cached at its strike's own size, which
-        // the key holds, not at the run's, so the run's size does not bound
-        // it; and vello_gpu can draw a bitmap glyph only from the atlas.
-        let bitmap_cache_enabled = self.atlas_cacher.config().is_some();
         let outline_cache_enabled = colr_bitmap_cache_enabled
             // Due to the various parameters that would need to be considered in the cache key,
             // we never cache stroked outlines for now. For COLR and bitmap, this doesn't matter
@@ -481,6 +479,7 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
         let context_color_packed = pack_color(context_color);
         let scale_props =
             GlyphScaleProperties::new(draw_props.font_size, font_info.upem, hinted, style);
+        let font_embolden = scale_props.embolden_in_cache_units(font_embolden, run_size);
 
         let mut first_skipped = None;
         let mut skipped_count = 0;
@@ -659,7 +658,7 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
 
                 // Bitmaps are not hinted and have no sub-pixel offset or
                 // context color; variation coords are irrelevant for fixed strikes.
-                let cache_key = bitmap_cache_enabled.then(|| GlyphCacheKey {
+                let cache_key = colr_bitmap_cache_enabled.then(|| GlyphCacheKey {
                     font_id: font_info.id,
                     font_index: font_info.index,
                     glyph_id: glyph.id,
@@ -844,6 +843,8 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
             hinting_instance.is_some(),
             Style::Fill,
         );
+        let font_embolden =
+            scale_props.embolden_in_cache_units(font_embolden, self.prepared_run.run_size);
         let outline_to_nominal_scale =
             f64::from(self.prepared_run.run_size / scale_props.cache_size);
         let outline_transform = self
@@ -872,7 +873,7 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
         // Collect and merge exclusion zones from all glyphs.
         let exclusions = &mut self.underline_span_cache;
         // We `drain` this when creating the iterator, but just in case...
-        exclusions.truncate(0);
+        exclusions.clear();
 
         for glyph in self.glyph_iterator.clone() {
             // TODO: skip ink for color and bitmap glyphs
@@ -1269,6 +1270,24 @@ impl GlyphScaleProperties {
             }
         }
     }
+
+    /// Convert embolden settings from pixels at the run's font size into the units of the
+    /// cached outline.
+    ///
+    /// The embolden amount and tolerance are in the same space as `GlyphRun::font_size`, so
+    /// emboldening scales with the run transform, like the rest of the glyph. This keeps the
+    /// result independent of whether that transform was folded into the font size.
+    fn embolden_in_cache_units(&self, embolden: FontEmbolden, run_size: f32) -> FontEmbolden {
+        if embolden.amount == Diagonal2::new(0.0, 0.0) || run_size == 0.0 {
+            return embolden;
+        }
+        let factor = f64::from(self.cache_size / run_size);
+        FontEmbolden {
+            amount: Diagonal2::new(embolden.amount.xx * factor, embolden.amount.yy * factor),
+            tolerance: embolden.tolerance * factor,
+            ..embolden
+        }
+    }
 }
 
 /// Calculate transform for outline glyphs.
@@ -1413,23 +1432,29 @@ fn calculate_colr_metrics<'a>(
 
     // TODO: Cache this across frames.
     let colr_info = get_colr_info(font_ref, color_glyph, location, outline_cache, font_info);
-    let bbox = color_glyph
-        // First try to get the clip bbox from the COLR table,
-        // as this one has the highest priority.
+    // First try to get the clip bbox from the COLR table, as this one has the highest priority.
+    let clip_box = color_glyph
         .bounding_box(location, Size::unscaled())
-        .map(convert_bounding_box)
+        .map(convert_bounding_box);
+    let has_clip_box = clip_box.is_some();
+    let bbox = clip_box
         // Otherwise, we use the conservative bounding box we determined before.
         .or(colr_info.bbox)
         .unwrap_or(Rect::ZERO);
 
     // Calculate the position of the rectangle that will contain the rendered pixmap in device
     // coordinates.
-    let scaled_bbox = Rect {
+    let mut scaled_bbox = Rect {
         x0: bbox.x0 * scale_factor_x,
         y0: bbox.y0 * scale_factor_y,
         x1: bbox.x1 * scale_factor_x,
         y1: bbox.y1 * scale_factor_y,
     };
+
+    // Inflate bbox to avoid conflation artifacts, see <https://github.com/linebender/vello/issues/1983>
+    if !has_clip_box && colr_info.bbox.is_some() {
+        scaled_bbox = scaled_bbox.inflate(2.0, 2.0);
+    }
 
     ColrMetrics {
         transform,
@@ -2396,7 +2421,7 @@ mod tests {
         }
 
         fn atlas_image_source(&self, atlas_slot: &AtlasSlot) -> ImageSource {
-            ImageSource::opaque_id(ImageId::new(atlas_slot.page_index))
+            ImageSource::Atlas(ImageId::new(atlas_slot.page_index))
         }
 
         fn atlas_paint_transform(&self, atlas_slot: &AtlasSlot) -> Affine {
@@ -2563,38 +2588,6 @@ mod tests {
         ensure_no_cache(TestGlyphKind::Bitmap, Style::Fill, false);
     }
 
-    // PATCH(diaryx): a bitmap glyph is cached above `max_cached_font_size`
-    // and in synthesised italic, where vello_gpu could not draw it uncached.
-    #[cfg(feature = "png")]
-    #[test]
-    fn large_or_skewed_bitmap_glyph_is_cached() {
-        let font = test_font(TestGlyphKind::Bitmap);
-        let glyph = test_glyph(&font, TestGlyphKind::Bitmap);
-        let mut resources = TestResources::default();
-        for (font_size, glyph_transform) in [(200.0, None), (20.0, Some(Affine::skew(0.2, 0.0)))] {
-            let transform = Affine::translate((0.0, font_size as f64));
-            let mut run = GlyphRun {
-                font: font.clone(),
-                font_size,
-                font_embolden: FontEmbolden::default(),
-                transform,
-                scene_paint_transform: transform,
-                glyph_transform,
-                normalized_coords: &[],
-                hint: false,
-            }
-            .build(
-                core::iter::once(glyph),
-                resources.prep_cache.as_mut(),
-                AtlasCacher::Enabled(&mut resources.glyph_atlas, &mut resources.image_cache),
-            );
-            assert_eq!(run.fill_glyphs(&mut resources.renderer), Ok(()));
-        }
-        // One entry: the strike is the same at either size, and both drew it.
-        assert_eq!(resources.glyph_atlas.len(), 1);
-        assert_eq!(resources.glyph_atlas.cache_hits(), 1);
-    }
-
     #[test]
     fn glyph_without_supported_representation_is_reported() {
         let font = FontData::new(Blob::new(Arc::new(ROBOTO_FONT)), 0);
@@ -2631,5 +2624,55 @@ mod tests {
                 skipped_count: 1,
             })
         );
+    }
+
+    #[test]
+    fn embolden_does_not_depend_on_scale_folding() {
+        let embolden = FontEmbolden::new(Diagonal2::new(1.0, 0.5));
+        let run_size = 22.0;
+        let upem = 2048.0;
+        // Embolden amount and tolerance in device pixels, for a run drawn at 2x.
+        let device = |draw_size: f32, hinted: bool, transform_scale: f64| {
+            let props = GlyphScaleProperties::new(draw_size, upem, hinted, Style::Fill);
+            let embolden = props.embolden_in_cache_units(embolden, run_size);
+            let scale = props.draw_scale * transform_scale;
+            [
+                embolden.amount.xx * scale,
+                embolden.amount.yy * scale,
+                embolden.tolerance * scale,
+            ]
+        };
+
+        let expected = [2.0, 1.0, 0.2];
+        for actual in [
+            // Uniform scale folded into the font size.
+            device(44.0, false, 1.0),
+            // Hinted, with the scale folded into the font size.
+            device(44.0, true, 1.0),
+            // Not folded (e.g. rotation or non-uniform scale): the transform scales the outline.
+            device(22.0, false, 2.0),
+        ] {
+            for (actual, expected) in actual.into_iter().zip(expected) {
+                assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn unhinted_embolden_cache_units_ignore_folded_scale() {
+        // While zooming, the folded draw size changes every frame. The units the outline is
+        // cached in must not, so that emboldened outlines stay cached.
+        let embolden = FontEmbolden::new(Diagonal2::new(0.2, 0.25));
+        let cached = |draw_size: f32| {
+            let props = GlyphScaleProperties::new(draw_size, 2048.0, false, Style::Fill);
+            let embolden = props.embolden_in_cache_units(embolden, 16.0);
+            (
+                props.cache_size.to_bits(),
+                f32_bits(embolden.amount.xx),
+                f32_bits(embolden.amount.yy),
+                f32_bits(embolden.tolerance),
+            )
+        };
+        assert_eq!(cached(16.0), cached(16.48));
     }
 }
