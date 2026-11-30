@@ -9,8 +9,8 @@ carries what we need now.
 
 - **`leaf`**: the branch every org app builds its Blitz stack from, leaf's
   and others' (the name is where it began). It starts at the release tag
-  dioxus-native pins exactly (`v0.3.0-beta.4` for dioxus-native
-  0.8.0-alpha.3), so its crates keep that version and can replace the
+  dioxus-native pins exactly (`v0.3.0-beta.6` for dioxus-native
+  0.8.0-alpha.4), so its crates keep that version and can replace the
   published ones through `[patch.crates-io]`; our changes are commits on top.
 - **`main`**: upstream's, kept as it is.
 
@@ -37,9 +37,6 @@ anyrender_svg = { git = "https://github.com/diaryx-org/blitz", branch = "leaf" }
 # Vello's shaders, patched (patches/vello_shaders/PATCH.md): no reads out of
 # bounds, for the iPhone 12 Pro; alone, as anyrender_vello
 vello_shaders = { git = "https://github.com/diaryx-org/blitz", branch = "leaf" }
-# On Android, with accessibility: AccessKit's adapter, with a fix it has not
-# released (patches/accesskit_android/PATCH.md)
-accesskit_android = { git = "https://github.com/diaryx-org/blitz", branch = "leaf" }
 # On Redox (Orbital): winit's backend with Orbital's HiDPI scale
 # (patches/winit-orbital/PATCH.md), and, for the `vello` feature on the GPU,
 # the four wgpu crates that build its GLES backend over Mesa's Orbital EGL
@@ -50,9 +47,9 @@ wgpu = { git = "https://github.com/diaryx-org/blitz", branch = "leaf" }
 wgpu-core = { git = "https://github.com/diaryx-org/blitz", branch = "leaf" }
 wgpu-core-deps-windows-linux-android = { git = "https://github.com/diaryx-org/blitz", branch = "leaf" }
 wgpu-hal = { git = "https://github.com/diaryx-org/blitz", branch = "leaf" }
-# Or, with the `vello-hybrid` feature, the four that draw emoji, backdrop
+# Or, with the `vello-gpu` feature (`vello-hybrid` before Blitz 0.3.0-beta.6), the four that draw emoji, backdrop
 # filters and color matrices with it (patches/*/PATCH.md)
-anyrender_vello_hybrid = { git = "https://github.com/diaryx-org/blitz", branch = "leaf" }
+anyrender_vello_gpu = { git = "https://github.com/diaryx-org/blitz", branch = "leaf" }
 glifo = { git = "https://github.com/diaryx-org/blitz", branch = "leaf" }
 vello_gpu = { git = "https://github.com/diaryx-org/blitz", branch = "leaf" }
 vello_gpu_shaders = { git = "https://github.com/diaryx-org/blitz", branch = "leaf" }
@@ -72,8 +69,8 @@ as `leaf`'s events no longer compile with the published one (its
 `PATCH.md`):
 
 ```toml
-dioxus-native = { git = "https://github.com/diaryx-org/blitz", branch = "leaf", version = "0.8.0-alpha.3" }
-dioxus-native-dom = { git = "https://github.com/diaryx-org/blitz", branch = "leaf", version = "0.8.0-alpha.3" }
+dioxus-native = { git = "https://github.com/diaryx-org/blitz", branch = "leaf", version = "0.8.0-alpha.4" }
+dioxus-native-dom = { git = "https://github.com/diaryx-org/blitz", branch = "leaf", version = "0.8.0-alpha.4" }
 ```
 
 Each with its `version`: the repository holds the older line under the same
@@ -86,7 +83,7 @@ names (`packages/`), and without it Cargo finds two candidates and stops.
 - **A new Blitz release** that dioxus-native moves to: `leaf` is rebased onto
   its tag. A change upstream now has is dropped then. The winit backends in
   `patches/` move with it, to the winit that release pins, and
-  `anyrender_vello`, `anyrender_svg`, `anyrender_vello_hybrid`, `glifo`, `vello_gpu`,
+  `anyrender_vello`, `anyrender_svg`, `anyrender_vello_gpu`, `glifo`, `vello_gpu`,
   `vello_gpu_shaders` and `vello_shaders` to the anyrender and vello it takes,
   and the four wgpu crates to the wgpu that anyrender takes; each goes when its fix is in that release.
 - **A winit fix** goes upstream to winit, not Blitz (each `PATCH.md` says
@@ -127,7 +124,8 @@ page:
   `accesskit_xplat::set_android_host_view` (a NativeActivity has no view to
   offer), and fails soft where it found neither. Found in Diaryx's Android
   app, where TalkBack reads and presses its screens with these and the
-  `winit-android` and `accesskit_android` patches below.
+  `winit-android` patch below (and AccessKit's fix for typing into an
+  empty field, released in accesskit_android 0.9.1).
 - On the web, the tree at all: `accesskit_xplat` had no web adapter, so a
   page drawn on a canvas had the null one and assistive tech saw one box.
   `platform_impl/web.rs` mirrors the tree as transparent elements laid over
@@ -248,10 +246,6 @@ app; and `winit-web` (an input method through a hidden textarea, which is
 what raises a phone's keyboard, given only for a tap on text), from
 Diaryx's web build.
 
-And `accesskit_android`, the adapter `accesskit_xplat` takes on Android, with
-AccessKit's unreleased fix for a crash on the first letter typed into an
-empty field (AccessKit/accesskit#813).
-
 And `dioxus-native` itself, in `patches/dioxus-native`: `open_window`, so
 an app opens more windows than the one it was launched in, each running a
 `VirtualDom` of its own. From Diaryx's desktop app, where a screen is a
@@ -289,19 +283,21 @@ now index `max(ix, 1u) - 1u`. An iPhone 12 Pro's first frame stopped on a
 GPU page fault in `tile_alloc` and the app stayed black. Vello compiles
 every stage unchecked, as published; the shaders no longer need checks.
 
-And `anyrender_vello_hybrid` and `glifo`, so that Blitz's default renderer
-draws a bitmap glyph, which every Apple Color Emoji is: from glifo's atlas,
-with `png` on, at any size and in synthesised italic. Before, an emoji drew
+And `anyrender_vello_gpu` and `glifo`, so that Blitz's default renderer
+(`vello-gpu`) draws a bitmap glyph, which every Apple Color Emoji is: from
+glifo's atlas, at any size and in synthesised italic, whether or not the
+renderer's own glyph caching is on (a run goes through the atlas when its
+font has bitmap glyphs). Before, an emoji drew
 as nothing or panicked, and the org's apps built with classic `vello` for
 it.
 
-And `vello_gpu`, with `anyrender_vello_hybrid`, so that `vello-hybrid` draws
+And `vello_gpu`, with `anyrender_vello_gpu`, so that `vello-gpu` draws
 CSS `backdrop-filter`: what is beneath an element, filtered, through its
 border box (`patches/vello_gpu/PATCH.md`). `blitz-paint` clips a backdrop to
 the rounded border box rather than its bounding rectangle.
 
-And `vello_gpu_shaders`, with `vello_gpu` and `anyrender_vello_hybrid`, so
-that `vello-hybrid` draws color matrices (CSS's `brightness()`, `contrast()`
+And `vello_gpu_shaders`, with `vello_gpu` and `anyrender_vello_gpu`, so
+that `vello-gpu` draws color matrices (CSS's `brightness()`, `contrast()`
 and the rest) and a filter of a blur and a matrix after it: blurred shapes
 that merge, the "gooey" effect.
 
@@ -334,6 +330,11 @@ sampled at each frame, a notch is eased over about 75 ms, and lifted fingers
 glide on, slowing as the touch fling does, until two fingers set down, a
 press, the pointer moving or new scrolling stop them. A Ctrl- or Cmd-wheel goes through as it
 comes. macOS sends momentum of its own and is left as it was.
+What the smoother gives out goes to the page as `Moved` from an unknown
+source, so upstream's trackpad axis lock (blitz-dom's `events/wheel.rs`,
+from 0.3.0-beta.6) passes it on both axes, as this path scrolled before;
+an event that bypasses the smoother carries winit's phase and source and is
+locked as upstream locks it.
 
 And a package upstream does not have, `blitz-tui` (on the `tui` branch until
 it merges into `leaf`): Blitz's laid-out page painted into a terminal's
