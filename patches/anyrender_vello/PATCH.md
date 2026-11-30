@@ -1,9 +1,11 @@
-# anyrender_vello 0.15.0, patched
+# anyrender_vello 0.16.0, patched
 
-The crate dioxus-native 0.8.0-alpha.3 takes for its `vello` renderer, kept
+The crate dioxus-native 0.8.0-alpha.4 takes for its `vello` renderer, kept
 here beside the Blitz it draws. It came from diaryx-org/diaryx's
 `apps/diaryx/patches/anyrender_vello`, where it was vendored on 2026-10-18;
-`git log -p -- patches/anyrender_vello` here is the patch.
+`git log -p -- patches/anyrender_vello` here is the patch. It moved to
+0.16.0 (anyrender 0.15, vello 0.12) with Blitz 0.3.0-beta.6 on 2026-11-29;
+upstream 0.16.0 has none of the three changes below.
 
 Consumers take it with `[patch.crates-io]` in their root manifest, from this
 repository's branch the rest of their Blitz comes from, `{ git =
@@ -82,4 +84,4 @@ same held at about 350 MB. Nothing piles up.
 When dioxus-native lets the frame latency be set (a field on its
 `RendererOptions`), or anyrender_vello defaults it higher, and dioxus-native
 moves to that release; an app then sets it there. DioxusLabs/anyrender#93
-made it configurable, defaulting to 1.
+made it configurable, defaulting to 1; 0.16.0 still defaults to 1.
