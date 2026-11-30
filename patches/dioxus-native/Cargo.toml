@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "dioxus-native"
-version = "0.8.0-alpha.3"
+version = "0.8.0-alpha.4"
 authors = [
     "Jonathan Kelley",
     "Nico Burns",
@@ -46,7 +46,6 @@ accessibility = [
 ]
 apple-font-embolden = ["blitz-paint/apple-font-embolden"]
 autofocus = ["blitz-dom/autofocus"]
-clipboard = ["blitz-shell/clipboard"]
 complex-scripts = ["blitz-dom/complex-scripts"]
 data-uri = ["blitz-shell/data-uri"]
 default = [
@@ -56,12 +55,16 @@ default = [
     "html",
     "svg",
     "system-fonts",
-    "clipboard",
     "file-dialog",
-    "vello-hybrid",
+    "vello-gpu",
     "woff",
     "text-transform-icu",
     "apple-font-embolden",
+]
+devtools = ["blitz-shell/devtools"]
+embedded-devtools-frontend = [
+    "devtools",
+    "blitz-shell/embedded-devtools-frontend",
 ]
 file-dialog = ["blitz-shell/file-dialog"]
 floats = ["blitz-dom/floats"]
@@ -71,7 +74,7 @@ html = ["dep:blitz-html"]
 log-frame-times = [
     "anyrender_vello_cpu?/log_frame_times",
     "anyrender_vello?/log_frame_times",
-    "anyrender_vello_hybrid?/log_frame_times",
+    "anyrender_vello_gpu?/log_frame_times",
     "anyrender_skia?/log_frame_times",
 ]
 log-phase-times = ["blitz-dom/log-phase-times"]
@@ -84,11 +87,12 @@ net = [
     "dep:blitz-net",
 ]
 prelude = [
-    "dep:dioxus-core-macro",
+    "dep:dioxus-vdom-macro",
     "dep:dioxus-hooks",
     "dep:dioxus-signals",
     "dep:dioxus-stores",
     "dep:manganis",
+    "dioxus-vdom/manganis_08",
 ]
 scrollbars = ["blitz-paint/scrollbars"]
 skia = ["dep:anyrender_skia"]
@@ -129,8 +133,8 @@ vello-cpu-softbuffer = [
     "vello-cpu-base",
     "anyrender_vello_cpu/softbuffer_window_renderer",
 ]
-vello-hybrid = [
-    "dep:anyrender_vello_hybrid",
+vello-gpu = [
+    "dep:anyrender_vello_gpu",
     "dep:wgpu_context",
 ]
 woff = ["blitz-dom/woff"]
@@ -144,95 +148,95 @@ name = "dioxus_native"
 path = "src/lib.rs"
 
 [dependencies.anyrender]
-version = "0.14.0"
+version = "0.15.0"
 
 [dependencies.anyrender_skia]
-version = "0.12.0"
+version = "0.13.0"
 optional = true
 
 [dependencies.anyrender_vello]
-version = "0.15.0"
+version = "0.16.0"
 optional = true
 
 [dependencies.anyrender_vello_cpu]
-version = "0.18.0"
+version = "0.19.0"
 optional = true
 
-[dependencies.anyrender_vello_hybrid]
-version = "0.11.0"
+[dependencies.anyrender_vello_gpu]
+version = "0.12.0"
 optional = true
 
 [dependencies.blitz-dom]
-version = "=0.3.0-beta.4"
+version = "=0.3.0-beta.6"
 features = ["custom-widget"]
 default-features = false
 
 [dependencies.blitz-html]
-version = "=0.3.0-beta.4"
+version = "=0.3.0-beta.6"
 optional = true
 
 [dependencies.blitz-net]
-version = "=0.3.0-beta.4"
+version = "=0.3.0-beta.6"
 optional = true
 
 [dependencies.blitz-paint]
-version = "=0.3.0-beta.4"
+version = "=0.3.0-beta.6"
 features = ["custom-widget"]
 optional = true
 
 [dependencies.blitz-shell]
-version = "=0.3.0-beta.4"
+version = "=0.3.0-beta.6"
 default-features = false
 
 [dependencies.blitz-traits]
-version = "=0.3.0-beta.4"
+version = "=0.3.0-beta.6"
 
 [dependencies.cfg-if]
 version = "1.0.4"
 
 [dependencies.dioxus-asset-resolver]
-version = "=0.8.0-alpha.3"
+version = "=0.8.0-alpha.4"
 features = ["native"]
 
 [dependencies.dioxus-cli-config]
-version = "=0.8.0-alpha.3"
-
-[dependencies.dioxus-core]
-version = "=0.8.0-alpha.3"
-
-[dependencies.dioxus-core-macro]
-version = "=0.8.0-alpha.3"
-optional = true
+version = "=0.8.0-alpha.4"
 
 [dependencies.dioxus-devtools]
-version = "=0.8.0-alpha.3"
+version = "=0.8.0-alpha.4"
 optional = true
 
 [dependencies.dioxus-document]
-version = "=0.8.0-alpha.3"
+version = "=0.8.0-alpha.4"
 default-features = false
 
 [dependencies.dioxus-history]
-version = "=0.8.0-alpha.3"
+version = "=0.8.0-alpha.4"
 default-features = false
 
 [dependencies.dioxus-hooks]
-version = "=0.8.0-alpha.3"
+version = "=0.8.0-alpha.4"
 optional = true
 
 [dependencies.dioxus-html]
-version = "=0.8.0-alpha.3"
+version = "=0.8.0-alpha.4"
 default-features = false
 
 [dependencies.dioxus-native-dom]
-version = "=0.8.0-alpha.3"
+version = "=0.8.0-alpha.4"
 
 [dependencies.dioxus-signals]
-version = "=0.8.0-alpha.3"
+version = "=0.8.0-alpha.4"
 optional = true
 
 [dependencies.dioxus-stores]
-version = "=0.8.0-alpha.3"
+version = "=0.8.0-alpha.4"
+optional = true
+
+[dependencies.dioxus-vdom]
+version = "=0.8.0-alpha.4"
+
+[dependencies.dioxus-vdom-macro]
+version = "=0.8.0-alpha.4"
 optional = true
 
 [dependencies.futures-util]
@@ -244,16 +248,12 @@ version = "0.8"
 default-features = false
 
 [dependencies.manganis]
-version = "=0.8.0-alpha.3"
-features = ["dioxus"]
+version = "=0.8.0-alpha.4"
 optional = true
 
 [dependencies.peniko]
 version = "0.6.1"
 default-features = false
-
-[dependencies.rustc-hash]
-version = "2.1.1"
 
 [dependencies.slotmap]
 version = "1.0.7"
@@ -272,19 +272,24 @@ optional = true
 version = "1.2.2"
 
 [dependencies.wgpu_context]
-version = "0.10.0"
+version = "0.11.0"
 optional = true
 
 [dependencies.winit]
-version = "=0.31.0-beta.3"
+version = "=0.31.0-beta.4"
 
 [target.'cfg(all(target_os = "ios", target_abi = "sim"))'.dependencies.anyrender_vello_cpu]
-version = "0.18.0"
+version = "0.19.0"
 features = ["pixels_window_renderer"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.tokio]
 version = "1.52.1"
 features = ["rt-multi-thread"]
+optional = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies.anyrender_vello_gpu]
+version = "0.12.0"
+features = ["webgl"]
 optional = true
 
 [target.'cfg(target_os = "android")'.dependencies.android-activity]

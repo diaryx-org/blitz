@@ -17,7 +17,7 @@ mod dioxus_renderer;
 mod event_handlers;
 mod hooks;
 mod link_handler;
-mod windows;
+mod shortcut;
 
 #[cfg(feature = "prelude")]
 pub mod prelude;
@@ -55,23 +55,25 @@ pub fn current_android_app() -> android_activity::AndroidApp {
 #[cfg_attr(docsrs, doc(cfg(target_os = "android")))]
 pub use android_activity::AndroidApp;
 
-#[cfg(any(feature = "vello", feature = "vello-hybrid"))]
+#[cfg(any(feature = "vello", feature = "vello-gpu"))]
 pub use {
     dioxus_renderer::{Features, Limits},
     wgpu_context::DeviceHandle,
 };
 
+use blitz_dom::StyleThreading;
 pub use blitz_dom::{FontContext, Widget, build_single_font_ctx};
 pub use config::Config;
 pub use event_handlers::WinitEventHandlerId;
 pub use hooks::{use_back_button, use_window_event};
-pub use windows::open_window;
+pub use shortcut::KeyboardShortcut;
 pub use winit;
 pub use winit::dpi::{LogicalSize, PhysicalSize};
 pub use winit::window::WindowAttributes;
 
 use blitz_shell::{BlitzShellEvent, BlitzShellProxy, WindowConfig, create_default_event_loop};
-use dioxus_core::{ComponentFunction, Element, VirtualDom, consume_context, use_hook};
+use dioxus_vdom::{ComponentFunction, Element, VirtualDom, consume_context, use_hook};
+use link_handler::DioxusNativeNavigationProvider;
 use std::any::Any;
 use std::sync::Arc;
 use winit::{
@@ -130,12 +132,12 @@ pub fn launch_cfg_with_props<P: Clone + 'static, M: 'static>(
     }
 
     // Read config values
-    #[cfg(any(feature = "vello", feature = "vello-hybrid"))]
+    #[cfg(any(feature = "vello", feature = "vello-gpu"))]
     let (mut features, mut limits) = (None, None);
     let mut window_attributes = None;
     let mut config = None;
     for mut cfg in configs {
-        #[cfg(any(feature = "vello", feature = "vello-hybrid"))]
+        #[cfg(any(feature = "vello", feature = "vello-gpu"))]
         {
             cfg = try_read_config!(cfg, features, Features);
             cfg = try_read_config!(cfg, limits, Limits);
@@ -177,55 +179,74 @@ pub fn launch_cfg_with_props<P: Clone + 'static, M: 'static>(
 
     // Build the vdom first; the net provider, document, and other window-bound
     // contexts are attached below once the event-loop proxy exists.
-    let vdom = VirtualDom::new_with_props(app, props);
+    let mut vdom = VirtualDom::new_with_props(app, props);
 
-    // PATCH(diaryx): the root contexts, net provider, HTML parser, fonts and
-    // renderer options are kept in a template (`windows.rs`), which makes
-    // this window and any `open_window` asks for.
+    for context in contexts {
+        vdom.insert_any_root_context(context());
+    }
+
     #[cfg(all(feature = "net", not(target_arch = "wasm32")))]
-    let (inner_net_provider, net_provider) = {
+    let net_provider = {
         let net_waker = Some(Arc::new(proxy.clone()) as _);
         let inner_net_provider = Arc::new(blitz_net::Provider::new(net_waker));
+        vdom.provide_root_context(Arc::clone(&inner_net_provider));
 
-        let net_provider = Arc::new(DioxusNativeNetProvider::with_inner(
+        Arc::new(DioxusNativeNetProvider::with_inner(
             proxy.clone(),
-            Arc::clone(&inner_net_provider) as _,
-        )) as Arc<dyn NetProvider>;
-        (inner_net_provider, net_provider)
+            inner_net_provider as _,
+        )) as Arc<dyn NetProvider>
     };
 
     #[cfg(any(not(feature = "net"), target_arch = "wasm32"))]
     let net_provider = DioxusNativeNetProvider::shared(proxy.clone());
 
+    vdom.provide_root_context(Arc::clone(&net_provider));
+
     #[cfg(feature = "html")]
-    let html_parser_provider = Some(Arc::new(blitz_html::HtmlProvider) as _);
+    let html_parser_provider = {
+        let html_parser = Arc::new(blitz_html::HtmlProvider) as _;
+        vdom.provide_root_context(Arc::clone(&html_parser));
+        Some(html_parser)
+    };
     #[cfg(not(feature = "html"))]
     let html_parser_provider = None;
 
-    let template = windows::Template {
-        contexts,
-        #[cfg(all(feature = "net", not(target_arch = "wasm32")))]
-        inner_net_provider,
-        net_provider,
-        html_parser_provider,
-        font_ctx: config.font_ctx,
-        renderer: RendererOptions {
-            base_color: config.base_color,
-            alpha_mode: config.alpha_mode,
-            #[cfg(any(feature = "vello", feature = "vello-hybrid"))]
-            features,
-            #[cfg(any(feature = "vello", feature = "vello-hybrid"))]
-            limits,
-        },
-    };
+    let navigation_provider = Some(Arc::new(DioxusNativeNavigationProvider) as _);
 
     // Create document + window from the baked virtualdom
-    let config = template.window(vdom, config.window_attributes);
+    let doc = DioxusDocument::new(
+        vdom,
+        DocumentConfig {
+            net_provider: Some(net_provider),
+            html_parser_provider,
+            navigation_provider,
+            font_ctx: config.font_ctx,
+            style_threading: StyleThreading::Parallel,
+            ..Default::default()
+        },
+    );
+    #[cfg(any(feature = "vello", feature = "vello-gpu"))]
+    let renderer = DioxusNativeWindowRenderer::with_options(RendererOptions {
+        base_color: config.base_color,
+        alpha_mode: config.alpha_mode,
+        features,
+        limits,
+    });
+    #[cfg(not(any(feature = "vello", feature = "vello-gpu")))]
+    let renderer = DioxusNativeWindowRenderer::with_options(RendererOptions {
+        base_color: config.base_color,
+        alpha_mode: config.alpha_mode,
+    });
+    #[cfg(feature = "devtools")]
+    let devtools_shortcuts = std::mem::take(&mut config.devtools_shortcuts);
+    let config =
+        WindowConfig::with_attributes(Box::new(doc) as _, renderer, config.window_attributes);
 
     // Create application
-    windows::set_proxy(proxy.clone());
-    let application =
-        DioxusNativeApplication::new(proxy, event_queue, config).with_template(template);
+    #[allow(unused_mut)]
+    let mut application = DioxusNativeApplication::new(proxy, event_queue, config);
+    #[cfg(feature = "devtools")]
+    application.set_devtools_shortcuts(devtools_shortcuts);
 
     // Run event loop
     event_loop.run_app(application).unwrap();
