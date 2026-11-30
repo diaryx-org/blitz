@@ -40,6 +40,20 @@ fn a_heading_and_a_paragraph_read_as_their_text() {
 }
 
 #[test]
+fn a_positioned_box_inside_a_static_one_is_drawn_where_it_is_laid_out() {
+    // The relative box is painted by an ancestor further up than its static
+    // parent, and laid out relative to that parent, a line down.
+    let g = frame(
+        "<body style='margin:0'><p style='margin:0'>First</p><div><div style='position:relative'>Lifted</div></div></body>",
+        &options(),
+    );
+    let t = g.text();
+    let lines: Vec<&str> = t.lines().collect();
+    assert_eq!(lines[0], "First", "{t}");
+    assert_eq!(lines[1], "Lifted", "{t}");
+}
+
+#[test]
 fn a_bordered_box_is_drawn_in_box_characters() {
     let g = frame(
         "<body style='margin:0'><div style='border:1px solid white; width:100px; height:72px'></div></body>",

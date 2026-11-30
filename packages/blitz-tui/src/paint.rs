@@ -535,10 +535,16 @@ impl Painter<'_> {
             None => Vec::new(),
         };
         for kid in kids {
-            let fixed =
-                self.node(kid).taffy_position() == taffy::Position::Fixed && id == self.root;
+            let child = self.node(kid);
+            let fixed = child.taffy_position() == taffy::Position::Fixed && id == self.root;
             let o = if fixed {
                 (base.0 + scroll_v.x as f32, base.1 + scroll_v.y as f32)
+            } else if let Some(p) = child.lifted_paint_offset(id) {
+                // A positioned box lifted into this box's paint list past
+                // static ancestors is laid out relative to its own parent, not
+                // to this box: its location is measured from where that
+                // parent is, as blitz-paint places it.
+                (base.0 + p.x, base.1 + p.y)
             } else {
                 base
             };
