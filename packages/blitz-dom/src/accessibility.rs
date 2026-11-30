@@ -710,7 +710,7 @@ mod tests {
             viewport: Some(Viewport::new(800, 600, 2.0, ColorScheme::Light)),
             ..Default::default()
         });
-        doc.add_user_agent_stylesheet(crate::document::UserAgentStylesheet::parse(
+        doc.add_user_agent_stylesheet(crate::UserAgentStylesheet::parse(
             "html, body, div { display: block; } body { margin: 0; } \
              div { margin-left: 10px; margin-top: 20px; width: 300px; height: 100px; }",
         ));
@@ -849,7 +849,7 @@ mod tests {
             viewport: Some(Viewport::new(800, 600, 1.0, ColorScheme::Light)),
             ..Default::default()
         });
-        doc.add_user_agent_stylesheet(crate::document::UserAgentStylesheet::parse(
+        doc.add_user_agent_stylesheet(crate::UserAgentStylesheet::parse(
             "html, body, div, button { display: block; } .gone { display: none; }",
         ));
         let root_id = doc.root_node().id;

@@ -46,7 +46,7 @@ pub(crate) fn handle_key_or_input_event(
                         && el.attr(local_name!("disabled")).is_none()
                 })
         {
-            super::file_input::open_picker(doc, node_id, &mut dispatch_event);
+            super::file_input::open_picker(doc, node_id);
             return;
         }
 

@@ -1134,8 +1134,10 @@ mod password_tests {
     struct Clipboard(Mutex<String>);
 
     impl ShellProvider for Clipboard {
-        fn get_clipboard_text(&self) -> Result<String, ClipboardError> {
-            Ok(self.0.lock().unwrap().clone())
+        // Upstream's paste is asked for and answered later, as `UiEvent::Paste`,
+        // which the driver commits as an input method's text.
+        fn request_clipboard_text(&self) -> Result<(), ClipboardError> {
+            Ok(())
         }
         fn set_clipboard_text(&self, text: String) -> Result<(), ClipboardError> {
             *self.0.lock().unwrap() = text;
@@ -1263,6 +1265,9 @@ mod password_tests {
         assert_eq!(f.data.value(), "abc");
         *f.shell.0.lock().unwrap() = "pasted".into();
         f.press(Key::Character("v".into()), ACTION_MOD);
+        // The clipboard's answer, as the driver hands it on (`UiEvent::Paste`).
+        let pasted = f.shell.0.lock().unwrap().clone();
+        f.ime(BlitzImeEvent::Commit(pasted));
         assert_eq!(f.data.value(), "pasted");
         assert_eq!(f.shown(), bullets(6));
     }

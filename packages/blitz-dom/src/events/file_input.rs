@@ -15,7 +15,7 @@
 //! [`ShellProvider::pick_files`]: blitz_traits::shell::ShellProvider::pick_files
 //! [`ShellProvider::open_file_dialog`]: blitz_traits::shell::ShellProvider::open_file_dialog
 
-use blitz_traits::events::{BlitzInputEvent, DomEvent, DomEventData};
+use blitz_traits::events::{BlitzInputEvent, DomEvent, DomEventData, EventDispatchSource};
 use blitz_traits::files::{ChosenFile, FileRequest};
 use blitz_traits::shell::FileDialogFilter;
 use markup5ever::{LocalName, local_name};
@@ -36,11 +36,7 @@ pub(crate) fn request(doc: &BaseDocument, node_id: NodeId) -> FileRequest {
 }
 
 /// A press on the file input `node_id`: the system's picker.
-pub(crate) fn open_picker(
-    doc: &mut BaseDocument,
-    node_id: NodeId,
-    dispatch_event: &mut dyn FnMut(DomEvent),
-) {
+pub(crate) fn open_picker(doc: &mut BaseDocument, node_id: NodeId) {
     let request = request(doc, node_id);
     if doc.shell_provider.pick_files(node_id, request.clone()) {
         return;
@@ -66,7 +62,7 @@ pub(crate) fn open_picker(
         .collect();
     let answer = (!files.is_empty()).then_some(files);
     for event in doc.files_chosen(node_id, answer) {
-        dispatch_event(event);
+        doc.queue_event(event);
     }
 }
 
@@ -130,6 +126,7 @@ impl BaseDocument {
                     value,
                     files: Vec::new(),
                 }),
+                EventDispatchSource::UserAgent,
             )];
         };
 
@@ -152,8 +149,12 @@ impl BaseDocument {
 
         let data = BlitzInputEvent { value, files };
         vec![
-            DomEvent::new(node_id, DomEventData::Input(data.clone())),
-            DomEvent::new(node_id, DomEventData::Change(data)),
+            DomEvent::new(
+                node_id,
+                DomEventData::Input(data.clone()),
+                EventDispatchSource::UserAgent,
+            ),
+            DomEvent::new(node_id, DomEventData::Change(data), EventDispatchSource::UserAgent),
         ]
     }
 }
@@ -259,9 +260,11 @@ mod tests {
     #[test]
     fn a_press_asks_the_picker_for_what_the_input_asks_for() {
         let (mut doc, picker, input) = page(&[("accept", ".md,image/*"), ("multiple", "")]);
-        let mut events = Vec::new();
-        super::open_picker(&mut doc, input, &mut |e| events.push(e));
-        assert!(events.is_empty(), "nothing yet: the picker answers later");
+        super::open_picker(&mut doc, input);
+        assert!(
+            doc.pop_pending_event().is_none(),
+            "nothing yet: the picker answers later"
+        );
         let asked = picker.0.lock().unwrap().clone();
         assert_eq!(asked.len(), 1);
         let (target, request) = &asked[0];

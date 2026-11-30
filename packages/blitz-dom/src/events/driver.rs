@@ -429,8 +429,9 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
                 {
                     let events = self.doc.inner_mut().files_chosen(target, files);
                     for event in events {
-                        self.handle_dom_event(event);
+                        self.doc.inner_mut().queue_event(event);
                     }
+                    self.flush_pending_events();
                 }
                 #[cfg(not(feature = "file-input"))]
                 let _ = (target, files);

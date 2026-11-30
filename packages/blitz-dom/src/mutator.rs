@@ -1857,7 +1857,7 @@ mod test {
             viewport: Some(Viewport::new(800, 600, 1.0, ColorScheme::Light)),
             ..Default::default()
         });
-        doc.add_user_agent_stylesheet(crate::document::UserAgentStylesheet::parse(
+        doc.add_user_agent_stylesheet(crate::UserAgentStylesheet::parse(
             "html, body, div { display: block; }",
         ));
         let root_id = doc.root_node().id;
@@ -1898,7 +1898,7 @@ mod test {
             viewport: Some(Viewport::new(800, 600, 1.0, ColorScheme::Light)),
             ..Default::default()
         });
-        doc.add_user_agent_stylesheet(crate::document::UserAgentStylesheet::parse(
+        doc.add_user_agent_stylesheet(crate::UserAgentStylesheet::parse(
             "html, body, div { display: block; }",
         ));
         let root_id = doc.root_node().id;

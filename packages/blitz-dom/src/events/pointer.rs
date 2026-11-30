@@ -754,7 +754,7 @@ pub(crate) fn handle_click(doc: &mut BaseDocument, target: NodeId, event: &Blitz
                 // PATCH(diaryx): the system's picker, answered later.
                 #[cfg(feature = "file-input")]
                 local_name!("input") if el.attr(local_name!("type")) == Some("file") => {
-                    super::file_input::open_picker(doc, node_id, dispatch_event);
+                    super::file_input::open_picker(doc, node_id);
                 }
                 _ => {}
             }
@@ -763,13 +763,7 @@ pub(crate) fn handle_click(doc: &mut BaseDocument, target: NodeId, event: &Blitz
             // button or an element with a `tabindex` that is pressed: its
             // keys then reach it, and bubble from it.
             if doc.nodes[node_id].is_focussable() {
-                generate_focus_events(
-                    doc,
-                    &mut |doc| {
-                        doc.set_focus_to(node_id);
-                    },
-                    dispatch_event,
-                );
+                doc.set_focus_to(node_id);
                 break 'matched true;
             }
 
