@@ -1,12 +1,10 @@
-use std::ffi::{CStr, c_char, c_void};
-use std::ptr;
 use std::sync::Arc;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2::{ClassType, MainThreadMarker, available, msg_send};
+use objc2::{ClassType, MainThreadMarker, msg_send};
 use objc2_core_foundation::{CFIndex, CFRunLoopActivity, kCFRunLoopDefaultMode};
-use objc2_foundation::{NSNotificationCenter, NSNotificationName, NSObjectProtocol};
+use objc2_foundation::{NSNotificationCenter, NSObjectProtocol};
 use objc2_ui_kit::{
     UIApplication, UIApplicationDidBecomeActiveNotification,
     UIApplicationDidEnterBackgroundNotification, UIApplicationDidFinishLaunchingNotification,
@@ -19,7 +17,7 @@ use winit_common::core_foundation::{MainRunLoop, MainRunLoopObserver, tracing_ob
 use winit_common::foundation::create_observer;
 use winit_core::application::ApplicationHandler;
 use winit_core::cursor::{CustomCursor, CustomCursorSource};
-use winit_core::error::{EventLoopError, NotSupportedError, RequestError};
+use winit_core::error::{CreateWindowError, CustomCursorError, EventLoopError};
 use winit_core::event_loop::{
     ActiveEventLoop as RootActiveEventLoop, ControlFlow, DeviceEvents, EventLoopProvider,
     EventLoopProxy as CoreEventLoopProxy, OwnedDisplayHandle as CoreOwnedDisplayHandle,
@@ -45,15 +43,15 @@ impl RootActiveEventLoop for ActiveEventLoop {
     fn create_window(
         &self,
         window_attributes: winit_core::window::WindowAttributes,
-    ) -> Result<Box<dyn CoreWindow>, RequestError> {
+    ) -> Result<Box<dyn CoreWindow>, CreateWindowError> {
         Ok(Box::new(Window::new(self, window_attributes)?))
     }
 
     fn create_custom_cursor(
         &self,
         _source: CustomCursorSource,
-    ) -> Result<CustomCursor, RequestError> {
-        Err(NotSupportedError::new("create_custom_cursor is not supported").into())
+    ) -> Result<CustomCursor, CustomCursorError> {
+        Err(CustomCursorError::NotSupported)
     }
 
     fn available_monitors(&self) -> Box<dyn Iterator<Item = CoreMonitorHandle>> {
@@ -136,7 +134,6 @@ pub struct EventLoop {
     _did_enter_background_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
     _will_terminate_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
     _did_receive_memory_warning_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
-    _scene_will_connect_observer: Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
 
     _tracing_observers: Option<(MainRunLoopObserver, MainRunLoopObserver)>,
     _wakeup_observer: MainRunLoopObserver,
@@ -243,19 +240,6 @@ impl EventLoop {
             },
         );
 
-        let _scene_will_connect_observer = available!(ios = 13.0, tvos = 13.0, visionos = 1.0)
-            .then(|| {
-                create_observer(
-                    &center,
-                    // `scene:willConnectToSession:options:`
-                    uikit_notification_name(c"UISceneWillConnectNotification"),
-                    move |_| {
-                        let _entered = debug_span!("UISceneWillConnectNotification").entered();
-                        app_state::scene_will_connect(mtm)
-                    },
-                )
-            });
-
         let main_loop = MainRunLoop::get(mtm);
         let mode = unsafe { kCFRunLoopDefaultMode }.unwrap();
 
@@ -318,7 +302,6 @@ impl EventLoop {
             _did_enter_background_observer,
             _will_terminate_observer,
             _did_receive_memory_warning_observer,
-            _scene_will_connect_observer,
             _tracing_observers,
             _wakeup_observer,
             _main_events_cleared_observer,
@@ -351,18 +334,6 @@ impl EventLoop {
     }
 }
 
-/// Looks up a notification name at runtime. Linking to one that is newer than the app's oldest
-/// supported iOS version would stop the app from launching there.
-fn uikit_notification_name(symbol: &CStr) -> &'static NSNotificationName {
-    unsafe extern "C" {
-        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    }
-    const RTLD_DEFAULT: *mut c_void = ptr::without_provenance_mut(-2isize as usize);
-    let name: *const &'static NSNotificationName =
-        unsafe { dlsym(RTLD_DEFAULT, symbol.as_ptr()) }.cast();
-    unsafe { name.as_ref() }.copied().unwrap_or_else(|| panic!("UIKit has no {symbol:?}"))
-}
-
 impl EventLoopProvider for EventLoop {
     fn run_app<A: ApplicationHandler + 'static>(self, app: A) -> Result<(), EventLoopError> {
         self.run_app_never_return(app)
@@ -387,7 +358,7 @@ impl EventLoopProvider for EventLoop {
     fn create_custom_cursor(
         &self,
         custom_cursor: CustomCursorSource,
-    ) -> Result<CustomCursor, RequestError> {
+    ) -> Result<CustomCursor, CustomCursorError> {
         self.window_target().create_custom_cursor(custom_cursor)
     }
 }

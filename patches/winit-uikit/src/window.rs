@@ -14,11 +14,11 @@ use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSObject, NSObjectProtocol};
 use objc2_ui_kit::{
     UIApplication, UICoordinateSpace, UIEdgeInsets, UIResponder, UIScreen,
-    UIScreenOverscanCompensation, UIViewController, UIWindow, UIWindowScene,
+    UIScreenOverscanCompensation, UIViewController, UIWindow,
 };
 use tracing::{debug, debug_span, warn};
 use winit_core::cursor::Cursor;
-use winit_core::error::{NotSupportedError, RequestError};
+use winit_core::error::{CreateWindowError, NotSupportedError, RequestError};
 use winit_core::event::WindowEvent;
 use winit_core::icon::Icon;
 use winit_core::monitor::{Fullscreen, MonitorHandle as CoreMonitorHandle};
@@ -83,15 +83,6 @@ impl WinitUIWindow {
         let this: Retained<Self> = unsafe { msg_send![mtm.alloc(), initWithFrame: frame] };
 
         this.setRootViewController(Some(view_controller));
-
-        // Windows in apps that adopt the scene life cycle are only shown once attached to a scene.
-        if available!(ios = 13.0, tvos = 13.0, visionos = 1.0) && this.windowScene().is_none() {
-            let scene = UIApplication::sharedApplication(mtm)
-                .connectedScenes()
-                .into_iter()
-                .find_map(|scene| scene.downcast::<UIWindowScene>().ok());
-            this.setWindowScene(scene.as_deref());
-        }
 
         match window_attributes.fullscreen.clone() {
             Some(Fullscreen::Exclusive(monitor, ref video_mode)) => {
@@ -497,11 +488,11 @@ impl Window {
     pub(crate) fn new(
         event_loop: &ActiveEventLoop,
         mut window_attributes: WindowAttributes,
-    ) -> Result<Window, RequestError> {
-        if window_attributes.window_type() == WindowType::Popup {
-            return Err(RequestError::NotSupported(NotSupportedError::new(
-                "Popups are not implemented for iOS",
-            )));
+    ) -> Result<Window, CreateWindowError> {
+        match window_attributes.window_type() {
+            WindowType::Window => (),
+            WindowType::Popup => return Err(CreateWindowError::PopupNotSupported),
+            _ => panic!("Unknown WindowType"),
         }
 
         let mtm = event_loop.mtm;
