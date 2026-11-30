@@ -1,41 +1,36 @@
-use std::sync::Arc;
-
 use anyrender::filters::{EdgeMode, Filter, FilterEffect};
 use vello_common::filter_effects::FilterPrimitive;
 
-pub(crate) fn convert_filter(filter: Arc<Filter>) -> Option<vello_common::filter_effects::Filter> {
+pub(crate) fn convert_filter(filter: &Filter) -> Option<vello_common::filter_effects::Filter> {
     let nodes = filter.nodes();
     if nodes.is_empty() {
         return None;
     }
 
-    // Vello Hybrid only supports single-node filters at the moment
-    // PATCH(diaryx): every step of the filter, in order, not the first alone; vello_gpu draws a
-    // first step and the color matrices after it. A step it cannot draw is skipped.
-    let mut graph = vello_common::filter_effects::FilterGraph::new();
-    let mut output = None;
-    for node in nodes {
-        if let Some(primitive) = convert_filter_effect(&node.effect) {
-            output = Some(graph.add(primitive, None));
-        }
-    }
-    graph.set_output(output?);
-    Some(vello_common::filter_effects::Filter {
-        graph: std::sync::Arc::new(graph),
-    })
+    // Vello GPU only supports single-node filters at the moment
+    let node = &filter.nodes()[0];
+    let primitive = convert_filter_effect(&node.effect)?;
+    Some(vello_common::filter_effects::Filter::from_primitive(
+        primitive,
+    ))
 }
 
 pub(crate) fn convert_filter_effect(effect: &FilterEffect) -> Option<FilterPrimitive> {
     Some(match effect {
         FilterEffect::Flood(color) => FilterPrimitive::Flood { color: *color },
         FilterEffect::GaussianBlur(blur) => FilterPrimitive::GaussianBlur {
-            std_deviation: blur.std_deviation,
+            std_deviation_x: blur.std_deviation_x,
+            std_deviation_y: blur.std_deviation_y,
             edge_mode: convert_edge_mode(blur.edge_mode),
         },
+        // Vello has one standard deviation for both axes.
+        FilterEffect::DropShadow(shadow) if shadow.std_deviation_x != shadow.std_deviation_y => {
+            return None;
+        }
         FilterEffect::DropShadow(shadow) => FilterPrimitive::DropShadow {
             dx: shadow.dx,
             dy: shadow.dy,
-            std_deviation: shadow.std_deviation,
+            std_deviation: shadow.std_deviation_x,
             color: shadow.color,
             edge_mode: convert_edge_mode(shadow.edge_mode),
         },
@@ -43,9 +38,8 @@ pub(crate) fn convert_filter_effect(effect: &FilterEffect) -> Option<FilterPrimi
             dx: offset.x as f32,
             dy: offset.y as f32,
         },
-        // PATCH(diaryx): vello_gpu draws a color matrix.
-        FilterEffect::ColorMatrix(matrix) => FilterPrimitive::ColorMatrix { matrix: matrix.0 },
-        FilterEffect::Blend(_mode) => return None, //FilterPrimitive::Blend { mode: *mode },
+        FilterEffect::ColorMatrix(_matrix) => return None, //FilterPrimitive::ColorMatrix { matrix: matrix.0 },
+        FilterEffect::Blend(_mode) => return None,         //FilterPrimitive::Blend { mode: *mode },
         FilterEffect::ComponentTransfer(_component_transfer_filter) => return None,
         FilterEffect::Composite(_composite_operator) => return None,
         FilterEffect::Morphology(_morphology_filter) => return None,
