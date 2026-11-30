@@ -1,4 +1,4 @@
-# dioxus-native 0.8.0-alpha.3, patched
+# dioxus-native 0.8.0-alpha.4, patched
 
 The published dioxus-native that the org's apps launch with, kept here beside
 the Blitz it runs. `git log -p -- patches/dioxus-native` here is the patch;
@@ -33,7 +33,10 @@ window, running `app` in a `VirtualDom` of its own. It queues the request on
 the event loop's thread and wakes the loop with a new
 `DioxusNativeEvent::OpenWindows`, which makes each window then, with the
 active event loop: the window is made as the first one is, from the same
-root contexts, providers, fonts and renderer options.
+root contexts, providers, fonts and renderer options. Its document styles
+in parallel, as the first window's does since 0.8.0-alpha.4, and the
+devtools shortcuts (`Config::with_devtools_shortcuts`, new in alpha.4) open
+devtools in whichever window they are pressed in.
 
 - `src/windows.rs`, new: the `Template` kept from launch, and
   `open_window`.
@@ -57,5 +60,5 @@ loop's thread, so state shared between windows can live in a
 ## When it goes
 
 When dioxus-native can open a window from a running app (upstream
-DioxusLabs/dioxus, `packages/native`), and the org moves to that release.
-This is the change to propose there.
+DioxusLabs/dioxus, `packages/native`), and the org moves to that release;
+0.8.0-alpha.4 cannot yet. This is the change to propose there.

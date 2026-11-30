@@ -15,6 +15,7 @@ use crate::DioxusNativeWindowRenderer;
 #[cfg(feature = "devtools")]
 use crate::KeyboardShortcut;
 use crate::event_handlers::WindowEventHandlers;
+use crate::windows::{Template, take_openings};
 use crate::{BlitzShellEvent, DioxusDocument, WindowConfig, contexts::DioxusNativeDocument};
 #[cfg(feature = "devtools")]
 use winit::keyboard::{ModifiersState, PhysicalKey};
@@ -34,6 +35,10 @@ pub enum DioxusNativeEvent {
         attributes: Vec<(String, String)>,
         contents: Option<String>,
     },
+
+    /// PATCH(diaryx): make the windows [`open_window`](crate::open_window)
+    /// has asked for since this was last handled.
+    OpenWindows,
 }
 
 pub struct DioxusNativeApplication {
@@ -42,6 +47,14 @@ pub struct DioxusNativeApplication {
     event_handlers: Rc<WindowEventHandlers>,
     #[cfg(feature = "devtools")]
     devtools_shortcuts: DevtoolsShortcuts,
+    /// PATCH(diaryx): what a window `open_window` asks for is made with:
+    /// set by `launch_cfg_with_props`, and an application made without it
+    /// opens no more windows.
+    template: Option<Template>,
+    /// PATCH(diaryx): whether surfaces may be made now: from
+    /// `can_create_surfaces` until `destroy_surfaces`. A window asked for
+    /// outside that waits for the next `can_create_surfaces`.
+    surfaces: bool,
 }
 
 /// The state of [`Config::with_devtools_shortcuts`](crate::Config::with_devtools_shortcuts)
@@ -66,6 +79,8 @@ impl DioxusNativeApplication {
             event_handlers: Rc::new(WindowEventHandlers::default()),
             #[cfg(feature = "devtools")]
             devtools_shortcuts: DevtoolsShortcuts::default(),
+            template: None,
+            surfaces: false,
         }
     }
 
@@ -109,8 +124,86 @@ impl DioxusNativeApplication {
         false
     }
 
+    pub(crate) fn with_template(mut self, template: Template) -> Self {
+        self.template = Some(template);
+        self
+    }
+
+    /// PATCH(diaryx): make the window, give its `VirtualDom` the contexts
+    /// dioxus-native gives every window, build it, and keep it. Taken out of
+    /// `can_create_surfaces`, where the first window was made, so that
+    /// `OpenWindows` makes the others the same way.
+    fn init_window(
+        &mut self,
+        event_loop: &dyn ActiveEventLoop,
+        config: WindowConfig<DioxusNativeWindowRenderer>,
+    ) -> WindowId {
+        let mut window = View::init(config, event_loop, &self.inner.proxy);
+        let winit_window = Arc::clone(&window.window);
+        let renderer = window.renderer.clone();
+        let window_id = window.window_id();
+        let doc = window.downcast_doc_mut::<DioxusDocument>();
+
+        doc.vdom.in_scope(ScopeId::ROOT, || {
+            let shared: Rc<dyn dioxus_document::Document> = Rc::new(DioxusNativeDocument::new(
+                self.inner.proxy.clone(),
+                window_id,
+            ));
+            provide_context(shared);
+            provide_context(self.event_handlers.clone());
+        });
+
+        // Add shell provider
+        let shell_provider = doc.inner.borrow().shell_provider.clone();
+        doc.vdom
+            .in_scope(ScopeId::ROOT, move || provide_context(shell_provider));
+
+        // Add history
+        let history_provider: Rc<dyn History> = Rc::new(MemoryHistory::default());
+        doc.vdom
+            .in_scope(ScopeId::ROOT, move || provide_context(history_provider));
+
+        // Add renderer
+        doc.vdom
+            .in_scope(ScopeId::ROOT, move || provide_context(renderer));
+
+        // Add winit window
+        doc.vdom
+            .in_scope(ScopeId::ROOT, move || provide_context(winit_window));
+
+        // Queue rebuild
+        doc.initial_build();
+
+        // And then request redraw
+        window.request_redraw();
+
+        // todo(jon): we should actually mess with the pending windows instead of passing along the contexts
+        self.inner.windows.insert(window_id, window);
+        window_id
+    }
+
     pub fn add_window(&mut self, window_config: WindowConfig<DioxusNativeWindowRenderer>) {
         self.inner.add_window(window_config);
+    }
+
+    /// PATCH(diaryx): make the windows `open_window` asked for, when
+    /// surfaces may be made; else they stay queued for `can_create_surfaces`.
+    fn open_windows(&mut self, event_loop: &dyn ActiveEventLoop) {
+        if !self.surfaces || self.template.is_none() {
+            return;
+        }
+        for opening in take_openings() {
+            let Some(template) = &self.template else {
+                break;
+            };
+            let config = template.window((opening.vdom)(), opening.attributes);
+            let window_id = self.init_window(event_loop, config);
+            // The first window is resumed with the rest in
+            // `can_create_surfaces`; one made after has to be here.
+            if let Some(window) = self.inner.windows.get_mut(&window_id) {
+                window.resume();
+            }
+        }
     }
 
     fn handle_dioxus_native_event(
@@ -144,6 +237,8 @@ impl DioxusNativeApplication {
                 dioxus_devtools::DevserverMsg::FullReloadCommand => {}
                 _ => {}
             },
+
+            DioxusNativeEvent::OpenWindows => self.open_windows(event_loop),
 
             DioxusNativeEvent::CreateHeadElement {
                 name,
@@ -184,6 +279,7 @@ impl ApplicationHandler for DioxusNativeApplication {
     }
 
     fn destroy_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
+        self.surfaces = false;
         self.inner.destroy_surfaces(event_loop);
     }
 
@@ -196,50 +292,12 @@ impl ApplicationHandler for DioxusNativeApplication {
         tracing::debug!("Injecting document provider into all windows");
 
         if let Some(config) = self.pending_window.take() {
-            let mut window = View::init(config, event_loop, &self.inner.proxy);
-            let winit_window = Arc::clone(&window.window);
-            let renderer = window.renderer.clone();
-            let window_id = window.window_id();
-            let doc = window.downcast_doc_mut::<DioxusDocument>();
-
-            doc.vdom.in_scope(ScopeId::ROOT, || {
-                let shared: Rc<dyn dioxus_document::Document> = Rc::new(DioxusNativeDocument::new(
-                    self.inner.proxy.clone(),
-                    window_id,
-                ));
-                provide_context(shared);
-                provide_context(self.event_handlers.clone());
-            });
-
-            // Add shell provider
-            let shell_provider = doc.inner.borrow().shell_provider.clone();
-            doc.vdom
-                .in_scope(ScopeId::ROOT, move || provide_context(shell_provider));
-
-            // Add history
-            let history_provider: Rc<dyn History> = Rc::new(MemoryHistory::default());
-            doc.vdom
-                .in_scope(ScopeId::ROOT, move || provide_context(history_provider));
-
-            // Add renderer
-            doc.vdom
-                .in_scope(ScopeId::ROOT, move || provide_context(renderer));
-
-            // Add winit window
-            doc.vdom
-                .in_scope(ScopeId::ROOT, move || provide_context(winit_window));
-
-            // Queue rebuild
-            doc.initial_build();
-
-            // And then request redraw
-            window.request_redraw();
-
-            // todo(jon): we should actually mess with the pending windows instead of passing along the contexts
-            self.inner.windows.insert(window_id, window);
+            self.init_window(event_loop, config);
         }
 
         self.inner.can_create_surfaces(event_loop);
+        self.surfaces = true;
+        self.open_windows(event_loop);
     }
 
     fn new_events(&mut self, event_loop: &dyn ActiveEventLoop, cause: StartCause) {
