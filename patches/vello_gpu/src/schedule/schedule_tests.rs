@@ -7,11 +7,15 @@ use crate::filter::FILTER_ATLAS_PADDING;
 use crate::target::{RootTarget, TextureParity};
 use crate::{IntermediateTextureError, RenderError};
 use vello_common::filter_effects::{EdgeMode, Filter, FilterPrimitive};
-use vello_common::geometry::SizeU16;
+use vello_common::geometry::{RectU16, SizeU16};
 use vello_common::kurbo::Rect;
 use vello_common::peniko::{BlendMode, Color, Compose, Mix};
 #[cfg(all(feature = "probe", feature = "webgl"))]
-use vello_common::{TextureId, geometry::RectU16, paint::ImageSource, probe};
+use vello_common::{
+    TextureId,
+    paint::{ImageSource, TextureRegion},
+    probe,
+};
 
 #[cfg(all(feature = "probe", feature = "webgl"))]
 #[test]
@@ -24,7 +28,7 @@ fn probe_scene_uses_depth_buffer_when_enabled() {
         &mut case.scene,
         ImageSource::external_texture(
             TextureId(0),
-            RectU16::new(0, 0, image.width(), image.height()),
+            TextureRegion::Full,
             image.may_have_transparency(),
         ),
         &elements,
@@ -940,79 +944,64 @@ fn blend_is_constrained_to_parent_clip_bbox() {
     let _ = crate::blend::GpuBlendInstance::new(blend, None, SizeU16::new(64));
 }
 
-// PATCH(diaryx): backdrop filters.
-
-fn backdrop_case(nested: bool, clip: Option<Rect>) -> SceneCase {
-    let mut case = SceneCase::new(32, 32);
-    case.draw(Rect::new(0.0, 0.0, 32.0, 32.0), 1.0);
-    let backdrop = |case: &mut SceneCase| {
-        let clip = clip.map(|rect| vello_common::kurbo::Shape::to_path(&rect, 0.1));
-        case.scene.push_layer_with_backdrop(
-            clip.as_ref(),
-            None,
-            None,
-            None,
-            None,
-            Some(offset_filter()),
-        );
-        case.draw(Rect::new(8.0, 8.0, 16.0, 16.0), 0.5);
-        case.scene.pop_layer();
-    };
-    if nested {
-        case.layer(backdrop);
-    } else {
-        backdrop(&mut case);
+#[test]
+fn visible_area_cull_root_draws() {
+    let mut case = SceneCase::new(32, 8);
+    for x in [0.0, 8.0, 16.0, 24.0] {
+        case.draw_at(x, 0.5);
     }
-    case
-}
+    case.visible_scene_area = Some(RectU16::new(6, 0, 18, 8));
 
-fn filter_passes(scheduled: &ScheduledCase) -> usize {
-    scheduled
-        .views()
-        .iter()
-        .map(|round| round.filter_passes.iter().sum::<usize>())
-        .sum()
+    assert_eq!(case.schedule_root(true).views()[0].root.x, [8, 16]);
 }
 
 #[test]
-fn backdrop_at_the_root_renders_the_root_into_a_layer() {
-    let case = backdrop_case(false, Some(Rect::new(4.0, 4.0, 20.0, 20.0)));
-    assert!(case.scene.recorder.root_is_blend_target);
+fn no_visible_area_schedules_nothing() {
+    let mut case = SceneCase::new(32, 8);
+    case.draw_at(0.0, 0.5);
+    case.layer(|case| case.draw_at(8.0, 0.5));
+    case.visible_scene_area = None;
 
-    let scheduled = case
-        .schedule(RootTarget::UserSurface, SizeU16::new(64), 8, true)
-        .unwrap();
+    let scheduled = case.schedule_root(true);
 
-    // The backdrop's own filter, and the root blitted back to the surface.
-    assert_eq!(filter_passes(&scheduled), 1);
-    assert!(
-        scheduled
-            .views()
-            .iter()
-            .any(|round| round.root.has_child_layer)
-    );
+    assert!(scheduled.views().is_empty());
+    assert_eq!(scheduled.page_counts(), [0, 0]);
 }
 
 #[test]
-fn nested_backdrop_reads_its_parent_layer() {
-    let case = backdrop_case(true, Some(Rect::new(4.0, 4.0, 20.0, 20.0)));
-    assert!(!case.scene.recorder.root_is_blend_target);
+fn visible_area_skip_hidden_layers() {
+    let mut case = SceneCase::new(32, 8);
+    case.draw_at(0.0, 0.5);
+    case.layer(|case| case.layer(|case| case.draw_at(24.0, 0.5)));
+    case.visible_scene_area = Some(RectU16::new(0, 0, 16, 8));
 
-    let scheduled = case
-        .schedule(RootTarget::UserSurface, SizeU16::new(64), 8, true)
-        .unwrap();
+    let scheduled = case.schedule_root(true);
 
-    assert_eq!(filter_passes(&scheduled), 1);
+    assert_eq!(scheduled.page_counts(), [0, 0]);
+    assert_eq!(scheduled.views()[0].root.x, [0]);
 }
 
 #[test]
-fn backdrop_without_a_clip_draws_none() {
-    let case = backdrop_case(false, None);
-    assert!(!case.scene.recorder.root_is_blend_target);
+fn visible_area_skip_hidden_filter_layers() {
+    let mut case = SceneCase::new(64, 8);
+    let filter = Filter::from_primitive(FilterPrimitive::Offset { dx: 0.0, dy: 0.0 });
+    case.layer_with(None, None, Some(filter), |case| case.draw_at(48.0, 0.5));
+    case.visible_scene_area = Some(RectU16::new(0, 0, 16, 8));
 
-    let scheduled = case
-        .schedule(RootTarget::UserSurface, SizeU16::new(64), 8, true)
-        .unwrap();
+    assert_eq!(case.schedule_root(true).page_counts(), [0, 0]);
+}
 
-    assert_eq!(filter_passes(&scheduled), 0);
+#[test]
+fn visible_area_shrink_partially_visible_layers() {
+    let mut case = SceneCase::new(32, 8);
+    case.layer(|case| case.draw(Rect::new(0.0, 0.0, 32.0, 4.0), 0.5));
+    case.visible_scene_area = Some(RectU16::new(8, 0, 16, 8));
+
+    let scheduled = case.schedule_root(true);
+    let round = &scheduled.views()[0];
+
+    assert_eq!(round.root.x, [8]);
+    let clears = &round.clears[TextureParity::Odd.get_parity()];
+    assert_eq!(clears.len(), 1);
+    assert_eq!(clears[0].width(), 8);
 }

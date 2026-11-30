@@ -10,11 +10,12 @@ use alloc::vec::Vec;
 use bytemuck::{Pod, Zeroable};
 use vello_common::filter::drop_shadow::DropShadow;
 use vello_common::filter::flood::Flood;
-use vello_common::filter::gaussian_blur::{DecimationSizer, GaussianBlur, MAX_KERNEL_SIZE};
+use vello_common::filter::gaussian_blur::{
+    DecimationAxes, DecimationSizer, GaussianBlur, MAX_KERNEL_SIZE, decimation_levels,
+};
 use vello_common::filter::offset::Offset;
 use vello_common::filter::{FilterData, PreparedFilter};
 use vello_common::filter_effects::EdgeMode;
-use vello_common::filter_effects::{Filter, FilterPrimitive};
 use vello_common::geometry::{RectU16, SizeU16};
 use vello_common::util::RetainVec;
 
@@ -32,25 +33,10 @@ pub(crate) const FILTER_ATLAS_PADDING: u16 = MAX_KERNEL_SIZE as u16 / 2;
 
 // Since we store in RGBA32 texture.
 const BYTES_PER_TEXEL: usize = 16;
-const FILTER_SIZE_BYTES: usize = 48;
+const FILTER_SIZE_BYTES: usize = 64;
 const FILTER_SIZE_U32: usize = FILTER_SIZE_BYTES / 4;
 const COMPOSITE_ORIGINAL_SHIFT: u32 = 13;
 const COMPOSITE_ORIGINAL_MASK: u32 = 1 << COMPOSITE_ORIGINAL_SHIFT;
-/// PATCH(diaryx): set in the header when a color matrix follows the filter's own record.
-const HAS_COLOR_MATRIX_MASK: u32 = 1 << 14;
-/// PATCH(diaryx): the texel, counted from a filter's own record, where its color matrix begins.
-///
-/// Keep this in sync with `COLOR_MATRIX_TEXEL` in `filter.wesl`!
-const COLOR_MATRIX_TEXEL: u32 = 3;
-
-const _: () = assert!(
-    COLOR_MATRIX_TEXEL as usize * BYTES_PER_TEXEL == FILTER_SIZE_BYTES,
-    "the color matrix must start right after the filter's own record"
-);
-const _: () = assert!(
-    size_of::<GpuColorMatrix>() == 2 * FILTER_SIZE_BYTES,
-    "a color matrix takes two filter records"
-);
 
 const _: () = assert!(
     size_of::<GpuFilterData>() == FILTER_SIZE_BYTES,
@@ -78,8 +64,6 @@ pub(crate) mod filter_type {
     pub(crate) const FLOOD: u32 = 1;
     pub(crate) const GAUSSIAN_BLUR: u32 = 2;
     pub(crate) const DROP_SHADOW: u32 = 3;
-    /// PATCH(diaryx): no filter of its own, only a color matrix.
-    pub(crate) const COLOR_MATRIX: u32 = 4;
 }
 
 pub(crate) mod edge_mode {
@@ -99,8 +83,10 @@ pub(crate) mod pass_kind {
     pub(crate) const UPSCALE: u32 = 6;
     pub(crate) const COMPOSITE_DROP_SHADOW: u32 = 7;
     pub(crate) const COLORIZE: u32 = 8;
-    /// PATCH(diaryx): apply the filter's color matrix.
-    pub(crate) const COLOR_MATRIX: u32 = 9;
+    pub(crate) const DOWNSCALE_X: u32 = 9;
+    pub(crate) const DOWNSCALE_Y: u32 = 10;
+    pub(crate) const UPSCALE_X: u32 = 11;
+    pub(crate) const UPSCALE_Y: u32 = 12;
 }
 
 pub(crate) fn edge_mode_to_gpu(mode: EdgeMode) -> u32 {
@@ -118,22 +104,33 @@ fn pack_header(filter_type: u32) -> u32 {
     filter_type
 }
 
+/// Packs the header of a filter that blurs, with the decimation count and the number
+/// of linear taps of each axis.
 const fn pack_header_with_gaussian_params(
     filter_type: u32,
     edge_mode: u32,
-    n_decimations: u32,
-    n_linear_taps: u32,
+    n_decimations_x: u32,
+    n_linear_taps_x: u32,
+    n_decimations_y: u32,
+    n_linear_taps_y: u32,
 ) -> u32 {
     debug_assert!(filter_type <= 31, "filter_type must fit in 5 bits");
     debug_assert!(edge_mode <= 3, "edge_mode must fit in 2 bits");
-    debug_assert!(n_decimations <= 15, "n_decimations must fit in 4 bits");
-    debug_assert!(n_linear_taps <= 3, "n_linear_taps must fit in 2 bits");
+    debug_assert!(n_decimations_x <= 15, "n_decimations_x must fit in 4 bits");
+    debug_assert!(n_linear_taps_x <= 3, "n_linear_taps_x must fit in 2 bits");
+    debug_assert!(n_decimations_y <= 15, "n_decimations_y must fit in 4 bits");
+    debug_assert!(n_linear_taps_y <= 3, "n_linear_taps_y must fit in 2 bits");
 
-    filter_type | (edge_mode << 5) | (n_decimations << 7) | (n_linear_taps << 11)
+    filter_type
+        | (edge_mode << 5)
+        | (n_decimations_x << 7)
+        | (n_linear_taps_x << 11)
+        | (n_decimations_y << 14)
+        | (n_linear_taps_y << 18)
 }
 
 const _: () = assert!(
-    pack_header_with_gaussian_params(31, 3, 15, 3) & COMPOSITE_ORIGINAL_MASK == 0,
+    pack_header_with_gaussian_params(31, 3, 15, 3, 15, 3) & COMPOSITE_ORIGINAL_MASK == 0,
     "Gaussian filter parameters overlap the composite_original bit"
 );
 
@@ -217,7 +214,7 @@ pub(crate) struct GpuOffset {
     pub header: u32,
     pub dx: f32,
     pub dy: f32,
-    pub _padding: [u32; 9],
+    pub _padding: [u32; 13],
 }
 
 impl From<&Offset> for GpuOffset {
@@ -226,7 +223,7 @@ impl From<&Offset> for GpuOffset {
             header: pack_header(filter_type::OFFSET),
             dx: offset.dx,
             dy: offset.dy,
-            _padding: [0; 9],
+            _padding: [0; 13],
         }
     }
 }
@@ -236,7 +233,7 @@ impl From<&Offset> for GpuOffset {
 pub(crate) struct GpuFlood {
     pub header: u32,
     pub color: u32,
-    pub _padding: [u32; 10],
+    pub _padding: [u32; 14],
 }
 
 impl From<&Flood> for GpuFlood {
@@ -244,7 +241,7 @@ impl From<&Flood> for GpuFlood {
         Self {
             header: pack_header(filter_type::FLOOD),
             color: flood.color.premultiply().to_rgba8().to_u32(),
-            _padding: [0; 10],
+            _padding: [0; 14],
         }
     }
 }
@@ -253,11 +250,13 @@ impl From<&Flood> for GpuFlood {
 #[derive(Debug, Clone, Copy, PartialEq, Zeroable, Pod)]
 pub(crate) struct GpuGaussianBlur {
     pub header: u32,
-    pub center_weight: f32,
-    pub linear_weights: [f32; MAX_TAPS_PER_SIDE],
-    pub linear_offsets: [f32; MAX_TAPS_PER_SIDE],
-    // Needed since drop shadow has a bigger footprint.
-    pub _padding: [u32; 4],
+    pub center_weight_x: f32,
+    pub linear_weights_x: [f32; MAX_TAPS_PER_SIDE],
+    pub linear_offsets_x: [f32; MAX_TAPS_PER_SIDE],
+    pub center_weight_y: f32,
+    pub linear_weights_y: [f32; MAX_TAPS_PER_SIDE],
+    pub linear_offsets_y: [f32; MAX_TAPS_PER_SIDE],
+    pub _padding: [u32; 1],
 }
 
 impl From<&GaussianBlur> for GpuGaussianBlur {
@@ -266,7 +265,8 @@ impl From<&GaussianBlur> for GpuGaussianBlur {
         reason = "n_decimations fits in 4 bits"
     )]
     fn from(blur: &GaussianBlur) -> Self {
-        let lk = LinearKernel::new(&blur.kernel, blur.kernel_size);
+        let lk_x = LinearKernel::new(&blur.kernel_x, blur.kernel_size_x);
+        let lk_y = LinearKernel::new(&blur.kernel_y, blur.kernel_size_y);
 
         Self {
             header: pack_header_with_gaussian_params(
@@ -275,13 +275,18 @@ impl From<&GaussianBlur> for GpuGaussianBlur {
                 // Note that this could be exceeded in theory, but it would have to be a huge
                 // standard deviation! If it turns out to be a problem we can reserve additional
                 // bits for it in the future.
-                blur.n_decimations as u32,
-                lk.n_taps as u32,
+                blur.n_decimations_x as u32,
+                lk_x.n_taps as u32,
+                blur.n_decimations_y as u32,
+                lk_y.n_taps as u32,
             ),
-            center_weight: lk.center_weight,
-            linear_weights: lk.weights,
-            linear_offsets: lk.offsets,
-            _padding: [0; 4],
+            center_weight_x: lk_x.center_weight,
+            linear_weights_x: lk_x.weights,
+            linear_offsets_x: lk_x.offsets,
+            center_weight_y: lk_y.center_weight,
+            linear_weights_y: lk_y.weights,
+            linear_offsets_y: lk_y.offsets,
+            _padding: [0; 1],
         }
     }
 }
@@ -296,7 +301,7 @@ pub(crate) struct GpuDropShadow {
     pub dx: f32,
     pub dy: f32,
     pub color: u32,
-    pub _padding: [u32; 1],
+    pub _padding: [u32; 5],
 }
 
 impl From<&DropShadow> for GpuDropShadow {
@@ -313,9 +318,12 @@ impl From<&DropShadow> for GpuDropShadow {
         };
 
         Self {
+            // The shadow's blur is uniform, so both axes carry the same parameters.
             header: pack_header_with_gaussian_params(
                 filter_type::DROP_SHADOW,
                 edge_mode_to_gpu(shadow.edge_mode),
+                shadow.n_decimations as u32,
+                lk.n_taps as u32,
                 shadow.n_decimations as u32,
                 lk.n_taps as u32,
             ) | composite_original,
@@ -325,49 +333,9 @@ impl From<&DropShadow> for GpuDropShadow {
             dx: shadow.dx,
             dy: shadow.dy,
             color: shadow.color.premultiply().to_rgba8().to_u32(),
-            _padding: [0; 1],
+            _padding: [0; 5],
         }
     }
-}
-
-/// PATCH(diaryx): a 4x5 color matrix as five columns, the factors of R, G, B and A and then the
-/// offsets, each giving the R, G, B and A outputs. Stored in the two records after a filter's own.
-#[repr(C, align(16))]
-#[derive(Debug, Clone, Copy, PartialEq, Zeroable, Pod)]
-pub(crate) struct GpuColorMatrix {
-    pub columns: [[f32; 4]; 5],
-    pub _padding: [u32; 4],
-}
-
-impl GpuColorMatrix {
-    /// From a row-major 4x5 matrix, as `feColorMatrix` gives one.
-    fn new(matrix: &[f32; 20]) -> Self {
-        Self {
-            columns: core::array::from_fn(|column| {
-                core::array::from_fn(|row| matrix[row * 5 + column])
-            }),
-            _padding: [0; 4],
-        }
-    }
-
-    fn records(self) -> [GpuFilterData; 2] {
-        bytemuck::cast(self)
-    }
-}
-
-/// PATCH(diaryx): the matrix that applies `first`, then `second`, both row-major 4x5. The
-/// clamp between them that `feColorMatrix` would apply is skipped.
-fn compose_color_matrices(first: &[f32; 20], second: &[f32; 20]) -> [f32; 20] {
-    core::array::from_fn(|index| {
-        let (row, column) = (index / 5, index % 5);
-        let mut value: f32 = (0..4)
-            .map(|k| second[row * 5 + k] * first[k * 5 + column])
-            .sum();
-        if column == 4 {
-            value += second[row * 5 + 4];
-        }
-        value
-    })
 }
 
 #[repr(C, align(16))]
@@ -387,18 +355,28 @@ impl GpuFilterData {
         self.data[0] & 0x1F
     }
 
-    /// Returns the number of decimation levels encoded in the header.
-    pub(crate) fn n_decimations(&self) -> usize {
+    /// Returns the number of decimation levels along the x-axis encoded in the header.
+    pub(crate) fn n_decimations_x(&self) -> usize {
         ((self.data[0] >> 7) & 0xF) as usize
+    }
+
+    /// Returns the number of decimation levels along the y-axis encoded in the header.
+    pub(crate) fn n_decimations_y(&self) -> usize {
+        ((self.data[0] >> 14) & 0xF) as usize
+    }
+
+    /// Whether the x-axis kernel has taps besides its center, i.e. blurs at all.
+    fn blurs_x(&self) -> bool {
+        (self.data[0] >> 11) & 0x3 != 0
+    }
+
+    /// Whether the y-axis kernel has taps besides its center, i.e. blurs at all.
+    fn blurs_y(&self) -> bool {
+        (self.data[0] >> 18) & 0x3 != 0
     }
 
     pub(crate) fn composite_original(&self) -> bool {
         self.data[0] & COMPOSITE_ORIGINAL_MASK != 0
-    }
-
-    /// PATCH(diaryx): whether a color matrix follows the filter's own record.
-    pub(crate) fn has_color_matrix(&self) -> bool {
-        self.data[0] & HAS_COLOR_MATRIX_MASK != 0
     }
 
     pub(crate) fn needs_copy_pass(&self) -> bool {
@@ -507,13 +485,11 @@ impl FilterPassPlan {
                     builder.emit(pass_kind::FLOOD);
                 }
                 filter_type::GAUSSIAN_BLUR => {
-                    builder.emit_blur_sequence(filter.gpu_filter.n_decimations());
+                    builder.emit_blur_sequence(&filter.gpu_filter);
                 }
-                // PATCH(diaryx): only the color matrix, below.
-                filter_type::COLOR_MATRIX => {}
                 filter_type::DROP_SHADOW => {
                     builder.emit(pass_kind::OFFSET);
-                    builder.emit_blur_sequence(filter.gpu_filter.n_decimations());
+                    builder.emit_blur_sequence(&filter.gpu_filter);
                     if filter.gpu_filter.composite_original() {
                         builder.emit(pass_kind::COMPOSITE_DROP_SHADOW);
                     } else {
@@ -521,10 +497,6 @@ impl FilterPassPlan {
                     }
                 }
                 _ => unreachable!("unsupported filter type was encoded"),
-            }
-
-            if filter.gpu_filter.has_color_matrix() {
-                builder.emit(pass_kind::COLOR_MATRIX);
             }
 
             builder.ensure_result_in_original();
@@ -589,23 +561,17 @@ impl<'a> FilterPassBuilder<'a> {
 
     /// Compute and update source and destination sizes based on the pass kind.
     fn apply_pass_dimensions(&mut self, kind: u32) -> (SizeU16, SizeU16) {
-        match kind {
-            pass_kind::DOWNSCALE => {
-                let (sw, sh) = self.sizer.current();
-                let (dw, dh) = self.sizer.downscale();
-                (SizeU16::from_wh(sw, sh), SizeU16::from_wh(dw, dh))
-            }
-            pass_kind::UPSCALE => {
-                let (sw, sh) = self.sizer.current();
-                let (dw, dh) = self.sizer.upscale();
-                (SizeU16::from_wh(sw, sh), SizeU16::from_wh(dw, dh))
-            }
-            _ => {
-                let (w, h) = self.sizer.current();
-                let size = SizeU16::from_wh(w, h);
-                (size, size)
-            }
-        }
+        let (sw, sh) = self.sizer.current();
+        let (dw, dh) = match kind {
+            pass_kind::DOWNSCALE => self.sizer.downscale_axes(DecimationAxes::Both),
+            pass_kind::DOWNSCALE_X => self.sizer.downscale_axes(DecimationAxes::X),
+            pass_kind::DOWNSCALE_Y => self.sizer.downscale_axes(DecimationAxes::Y),
+            pass_kind::UPSCALE => self.sizer.upscale_axes(DecimationAxes::Both),
+            pass_kind::UPSCALE_X => self.sizer.upscale_axes(DecimationAxes::X),
+            pass_kind::UPSCALE_Y => self.sizer.upscale_axes(DecimationAxes::Y),
+            _ => (sw, sh),
+        };
+        (SizeU16::from_wh(sw, sh), SizeU16::from_wh(dw, dh))
     }
 
     /// Emit one pass, reading from the current region and writing to the other texture parity.
@@ -638,9 +604,9 @@ impl<'a> FilterPassBuilder<'a> {
         self.current_is_original = !self.current_is_original;
     }
 
-    /// Apply the sequences of passes that is needed to create a full Gaussian blur with
-    /// the given number of decimations.
-    fn emit_blur_sequence(&mut self, n_decimations: usize) {
+    /// Apply the passes of a blur: the per-axis decimation levels, one convolution per
+    /// axis that blurs, and the matching upscales.
+    fn emit_blur_sequence(&mut self, filter: &GpuFilterData) {
         // TODO: From my experiments, it would very much be worth it to add a
         // UPSCALE_4x and DOWNSCALE_4x pass, since unlike the CPU we can use bilinear
         // filtering for sampling and therefore don't need as many samples, and can reduce
@@ -649,23 +615,34 @@ impl<'a> FilterPassBuilder<'a> {
         // pixels will inevitably exhibit different behavior. Therefore, for now we stick to
         // this more straight-forward approach.
 
-        for _ in 0..n_decimations {
-            self.emit(pass_kind::DOWNSCALE);
+        let levels = decimation_levels(filter.n_decimations_x(), filter.n_decimations_y());
+        for axes in levels.clone() {
+            self.emit(match axes {
+                DecimationAxes::Both => pass_kind::DOWNSCALE,
+                DecimationAxes::X => pass_kind::DOWNSCALE_X,
+                DecimationAxes::Y => pass_kind::DOWNSCALE_Y,
+            });
         }
-        self.emit(pass_kind::BLUR_H);
 
-        let mut final_pass = pass_kind::BLUR_V;
-
-        if n_decimations > 0 {
+        if filter.blurs_x() {
+            self.emit(pass_kind::BLUR_H);
+        }
+        if filter.blurs_y() {
             self.emit(pass_kind::BLUR_V);
-            for _ in 0..n_decimations - 1 {
-                self.emit(pass_kind::UPSCALE);
-            }
-
-            final_pass = pass_kind::UPSCALE;
+        }
+        // Even out the pass count here, at the coarsest level, rather than copying the
+        // full-size result back to the original region at the end.
+        if filter.blurs_x() != filter.blurs_y() {
+            self.emit(pass_kind::COPY);
         }
 
-        self.emit(final_pass);
+        for axes in levels.rev() {
+            self.emit(match axes {
+                DecimationAxes::Both => pass_kind::UPSCALE,
+                DecimationAxes::X => pass_kind::UPSCALE_X,
+                DecimationAxes::Y => pass_kind::UPSCALE_Y,
+            });
+        }
     }
 
     fn ensure_result_in_original(&mut self) {
@@ -693,53 +670,11 @@ impl FilterContext {
         self.filters.clear();
     }
 
-    /// PATCH(diaryx): a filter is one primitive `vello_gpu` draws (an offset, a flood, a blur or a
-    /// drop shadow), then any color matrices, folded into one and applied last. Either part may
-    /// be missing. A primitive of any other kind, or a second one of those, is skipped.
     pub(crate) fn push(&mut self, filter_data: &FilterData) -> PreparedGpuFilter {
         let data_offset = self.total_texels();
-
-        let mut lead = None;
-        let mut matrix: Option<[f32; 20]> = None;
-        for primitive in &filter_data.filter.graph.primitives {
-            match primitive {
-                FilterPrimitive::ColorMatrix { matrix: next } => {
-                    matrix = Some(match &matrix {
-                        Some(first) => compose_color_matrices(first, next),
-                        None => *next,
-                    });
-                }
-                FilterPrimitive::Offset { .. }
-                | FilterPrimitive::Flood { .. }
-                | FilterPrimitive::GaussianBlur { .. }
-                | FilterPrimitive::DropShadow { .. }
-                | FilterPrimitive::DropShadowOnly { .. }
-                    if lead.is_none() && matrix.is_none() =>
-                {
-                    lead = Some(primitive.clone());
-                }
-                _ => {}
-            }
-        }
-
-        let mut data = match lead {
-            Some(lead) => GpuFilterData::from(&PreparedFilter::new(
-                &Filter::from_primitive(lead),
-                &filter_data.transform,
-            )),
-            None => {
-                let mut data = GpuFilterData::zeroed();
-                data.data[0] = pack_header(filter_type::COLOR_MATRIX);
-                data
-            }
-        };
-        if matrix.is_some() {
-            data.data[0] |= HAS_COLOR_MATRIX_MASK;
-        }
+        let prepared = PreparedFilter::new(&filter_data.filter, &filter_data.transform);
+        let data = GpuFilterData::from(&prepared);
         self.filters.push(data);
-        if let Some(matrix) = matrix {
-            self.filters.extend(GpuColorMatrix::new(&matrix).records());
-        }
 
         PreparedGpuFilter { data_offset, data }
     }
@@ -756,36 +691,8 @@ impl FilterContext {
         self.filters.len() as u32 * GpuFilterData::SIZE_TEXELS
     }
 
-    pub(crate) fn serialize_to_buffer(&self, buffer: &mut [u8]) {
-        let src = bytemuck::cast_slice::<GpuFilterData, u8>(&self.filters);
-        debug_assert!(
-            buffer.len() >= src.len(),
-            "filter data buffer too small: {} < {}",
-            buffer.len(),
-            src.len()
-        );
-        buffer[..src.len()].copy_from_slice(src);
-    }
-
-    /// Calculate the required height for the filter data texture.
-    /// Returns `None` if no filters are present.
-    pub(crate) fn required_filter_data_height(
-        &self,
-        resource_texture_dimension_2d: u32,
-    ) -> Option<u32> {
-        let required_texels = self.total_texels();
-
-        if required_texels == 0 {
-            return None;
-        }
-        let height = required_texels.div_ceil(resource_texture_dimension_2d);
-        // TODO: Turn into error.
-        assert!(
-            height <= resource_texture_dimension_2d,
-            "Filter texture height exceeds resource texture dimensions"
-        );
-
-        Some(height)
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        bytemuck::cast_slice(&self.filters)
     }
 }
 
@@ -824,7 +731,16 @@ mod tests {
     }
 
     fn gpu_blur(std_deviation: f32) -> GpuFilterData {
-        GpuGaussianBlur::from(&GaussianBlur::new(std_deviation, EdgeMode::None)).into()
+        gpu_anisotropic_blur(std_deviation, std_deviation)
+    }
+
+    fn gpu_anisotropic_blur(std_deviation_x: f32, std_deviation_y: f32) -> GpuFilterData {
+        GpuGaussianBlur::from(&GaussianBlur::new(
+            std_deviation_x,
+            std_deviation_y,
+            EdgeMode::None,
+        ))
+        .into()
     }
 
     fn gpu_shadow() -> GpuFilterData {
@@ -836,16 +752,6 @@ mod tests {
             AlphaColor::new([0.0, 0.0, 0.0, 1.0]),
         ))
         .into()
-    }
-
-    #[test]
-    #[should_panic(expected = "Filter texture height exceeds resource texture dimensions")]
-    fn filter_data_height_must_fit_resource_texture_limit() {
-        let context = FilterContext {
-            filters: alloc::vec![gpu_offset()],
-        };
-
-        let _ = context.required_filter_data_height(1);
     }
 
     fn step_layout(plan: &FilterPassPlan) -> Vec<Vec<(u32, u32)>> {
@@ -889,6 +795,51 @@ mod tests {
                 alloc::vec![(1, pass_kind::UPSCALE), (2, pass_kind::UPSCALE)],
                 alloc::vec![(2, pass_kind::UPSCALE)],
                 alloc::vec![(2, pass_kind::COMPOSITE_DROP_SHADOW)],
+            ]
+        );
+    }
+
+    /// An x-only blur decimates and convolves x alone; the odd pass count ends in the
+    /// temporary region, so a copy brings the result back.
+    #[test]
+    fn single_axis_blur_passes() {
+        let mut plan = FilterPassPlan::default();
+        plan.init(
+            [filter_op(gpu_anisotropic_blur(8.0, 0.0), 0)],
+            SizeU16::new(64),
+        );
+
+        assert_eq!(
+            step_layout(&plan),
+            [
+                alloc::vec![(0, pass_kind::DOWNSCALE_X)],
+                alloc::vec![(0, pass_kind::DOWNSCALE_X)],
+                alloc::vec![(0, pass_kind::BLUR_H)],
+                alloc::vec![(0, pass_kind::COPY)],
+                alloc::vec![(0, pass_kind::UPSCALE_X)],
+                alloc::vec![(0, pass_kind::UPSCALE_X)],
+            ]
+        );
+    }
+
+    /// Mixed deviations share the finest levels and then decimate the larger axis alone.
+    #[test]
+    fn mixed_axis_blur_passes() {
+        let mut plan = FilterPassPlan::default();
+        plan.init(
+            [filter_op(gpu_anisotropic_blur(3.0, 8.0), 0)],
+            SizeU16::new(64),
+        );
+
+        assert_eq!(
+            step_layout(&plan),
+            [
+                alloc::vec![(0, pass_kind::DOWNSCALE)],
+                alloc::vec![(0, pass_kind::DOWNSCALE_Y)],
+                alloc::vec![(0, pass_kind::BLUR_H)],
+                alloc::vec![(0, pass_kind::BLUR_V)],
+                alloc::vec![(0, pass_kind::UPSCALE_Y)],
+                alloc::vec![(0, pass_kind::UPSCALE)],
             ]
         );
     }
@@ -968,7 +919,7 @@ mod tests {
     #[test]
     fn test_gaussian_blur_round_trip() {
         check_round_trip(
-            GpuGaussianBlur::from(&GaussianBlur::new(2.0, EdgeMode::None)),
+            GpuGaussianBlur::from(&GaussianBlur::new(2.0, 2.0, EdgeMode::None)),
             filter_type::GAUSSIAN_BLUR,
         );
     }
@@ -1024,122 +975,5 @@ mod tests {
         let (kernel, size) = compute_gaussian_kernel(2.0);
         assert_eq!(size, 13);
         check_linear_kernel(&kernel, size, 3);
-    }
-
-    // PATCH(diaryx): color matrices.
-
-    const IDENTITY: [f32; 20] = [
-        1.0, 0.0, 0.0, 0.0, 0.0, //
-        0.0, 1.0, 0.0, 0.0, 0.0, //
-        0.0, 0.0, 1.0, 0.0, 0.0, //
-        0.0, 0.0, 0.0, 1.0, 0.0,
-    ];
-
-    /// Alpha scaled by 18 and lowered by 7: the threshold that makes blurred shapes goo.
-    const GOO: [f32; 20] = [
-        1.0, 0.0, 0.0, 0.0, 0.0, //
-        0.0, 1.0, 0.0, 0.0, 0.0, //
-        0.0, 0.0, 1.0, 0.0, 0.0, //
-        0.0, 0.0, 0.0, 18.0, -7.0,
-    ];
-
-    fn filter_data(primitives: impl IntoIterator<Item = FilterPrimitive>) -> FilterData {
-        let mut graph = vello_common::filter_effects::FilterGraph::new();
-        let mut output = None;
-        for primitive in primitives {
-            output = Some(graph.add(primitive, None));
-        }
-        graph.set_output(output.unwrap());
-        let filter = Filter {
-            graph: alloc::sync::Arc::new(graph),
-        };
-        FilterData::new(filter, vello_common::kurbo::Affine::IDENTITY)
-    }
-
-    fn blur_primitive() -> FilterPrimitive {
-        FilterPrimitive::GaussianBlur {
-            std_deviation: 8.0,
-            edge_mode: EdgeMode::None,
-        }
-    }
-
-    #[test]
-    fn composing_with_the_identity_changes_nothing() {
-        assert_eq!(compose_color_matrices(&IDENTITY, &GOO), GOO);
-        assert_eq!(compose_color_matrices(&GOO, &IDENTITY), GOO);
-    }
-
-    #[test]
-    fn composing_applies_the_first_matrix_first() {
-        // Alpha doubled, then raised by 0.25: 2a + 0.25, not 2(a + 0.25).
-        let mut double = IDENTITY;
-        double[18] = 2.0;
-        let mut raise = IDENTITY;
-        raise[19] = 0.25;
-        let composed = compose_color_matrices(&double, &raise);
-        assert_eq!((composed[18], composed[19]), (2.0, 0.25));
-    }
-
-    #[test]
-    fn a_color_matrix_is_stored_as_columns_after_the_filter() {
-        let mut context = FilterContext::default();
-        let prepared = context.push(&filter_data([
-            blur_primitive(),
-            FilterPrimitive::ColorMatrix { matrix: GOO },
-        ]));
-
-        assert_eq!(prepared.data.filter_type(), filter_type::GAUSSIAN_BLUR);
-        assert!(prepared.data.has_color_matrix());
-        // The blur's own record, then the matrix's two.
-        assert_eq!(context.filters.len(), 3);
-        let columns: [[f32; 4]; 5] =
-            bytemuck::cast_slice::<GpuFilterData, [f32; 4]>(&context.filters[1..])[..5]
-                .try_into()
-                .unwrap();
-        assert_eq!(columns[3], [0.0, 0.0, 0.0, 18.0]);
-        assert_eq!(columns[4], [0.0, 0.0, 0.0, -7.0]);
-        assert_eq!(context.total_texels(), 3 * GpuFilterData::SIZE_TEXELS);
-    }
-
-    #[test]
-    fn a_color_matrix_alone_has_no_filter_of_its_own() {
-        let mut context = FilterContext::default();
-        let prepared = context.push(&filter_data([FilterPrimitive::ColorMatrix { matrix: GOO }]));
-
-        assert_eq!(prepared.data.filter_type(), filter_type::COLOR_MATRIX);
-        assert!(prepared.data.has_color_matrix());
-
-        let mut plan = FilterPassPlan::default();
-        plan.init([filter_op(prepared.data, 0)], SizeU16::new(64));
-        assert_eq!(
-            step_layout(&plan),
-            alloc::vec![
-                alloc::vec![(0, pass_kind::COLOR_MATRIX)],
-                alloc::vec![(0, pass_kind::COPY)],
-            ]
-        );
-    }
-
-    #[test]
-    fn a_color_matrix_runs_after_the_blur() {
-        let mut context = FilterContext::default();
-        let prepared = context.push(&filter_data([
-            blur_primitive(),
-            FilterPrimitive::ColorMatrix { matrix: GOO },
-        ]));
-
-        let mut plan = FilterPassPlan::default();
-        plan.init([filter_op(prepared.data, 0)], SizeU16::new(64));
-        let kinds: Vec<u32> = step_layout(&plan)
-            .into_iter()
-            .map(|step| step[0].1)
-            .collect();
-        let matrix_at = kinds
-            .iter()
-            .position(|&kind| kind == pass_kind::COLOR_MATRIX);
-        let last_blur_pass = kinds
-            .iter()
-            .rposition(|&kind| matches!(kind, pass_kind::BLUR_V | pass_kind::UPSCALE));
-        assert!(matrix_at > last_blur_pass, "{kinds:?}");
     }
 }
