@@ -131,6 +131,8 @@
 mod app_state;
 mod event_loop;
 mod monitor;
+// leaf patch: `UITextInput` over an application's mirror.
+pub mod text_input;
 mod view;
 mod view_controller;
 mod window;

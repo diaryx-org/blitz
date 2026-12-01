@@ -108,6 +108,8 @@ features = [
     "NSGeometry",
     "NSObjCRuntime",
     "NSOperation",
+    # leaf patch: `setMarkedText:selectedRange:` and composed characters.
+    "NSRange",
     "NSString",
     "NSThread",
     "NSSet",

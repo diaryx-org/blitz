@@ -3,14 +3,17 @@ use std::cell::{Cell, RefCell};
 
 use dpi::PhysicalPosition;
 use objc2::rc::Retained;
-use objc2::runtime::{NSObjectProtocol, ProtocolObject};
-use objc2::{DefinedClass, MainThreadMarker, available, define_class, msg_send, sel};
+use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
+use objc2::{DefinedClass, MainThreadMarker, Message, available, define_class, msg_send, sel};
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect};
-use objc2_foundation::{NSObject, NSSet, NSString};
+use objc2_foundation::{
+    NSArray, NSComparisonResult, NSInteger, NSObject, NSRange, NSSet, NSString,
+};
 use objc2_ui_kit::{
     UIEvent, UIForceTouchCapability, UIGestureRecognizer, UIGestureRecognizerDelegate,
     UIGestureRecognizerState, UIKeyInput, UIPanGestureRecognizer, UIPinchGestureRecognizer,
-    UIResponder, UIRotationGestureRecognizer, UITapGestureRecognizer, UITextInputTraits, UITouch,
+    UIResponder, UIRotationGestureRecognizer, UITapGestureRecognizer, UITextInput,
+    UITextInputStringTokenizer, UITextInputTraits, UITextPosition, UITextRange, UITouch,
     UITouchPhase, UITouchType, UITraitEnvironment, UIView,
 };
 use tracing::{debug, debug_span, trace_span};
@@ -21,6 +24,7 @@ use winit_core::event::{
 use winit_core::keyboard::{Key, KeyCode, KeyLocation, NamedKey, NativeKeyCode, PhysicalKey};
 
 use super::app_state::{self, EventWrapper};
+use super::text_input::{self, Floating};
 use super::window::WinitUIWindow;
 
 pub struct WinitViewState {
@@ -330,25 +334,256 @@ define_class!(
         }
     }
 
-    unsafe impl UITextInputTraits for WinitView {}
+    // leaf patch: the keyboard's text traits, by what is being typed into
+    // (`text_input.rs`).
+    unsafe impl UITextInputTraits for WinitView {
+        #[unsafe(method(keyboardType))]
+        fn keyboard_type(&self) -> NSInteger {
+            text_input::traits().0
+        }
 
+        #[unsafe(method(autocapitalizationType))]
+        fn autocapitalization_type(&self) -> NSInteger {
+            text_input::traits().1
+        }
+
+        #[unsafe(method(autocorrectionType))]
+        fn autocorrection_type(&self) -> NSInteger {
+            text_input::traits().2
+        }
+
+        #[unsafe(method(spellCheckingType))]
+        fn spell_checking_type(&self) -> NSInteger {
+            text_input::traits().3
+        }
+
+        #[unsafe(method(smartDashesType))]
+        fn smart_dashes_type(&self) -> NSInteger {
+            text_input::traits().4
+        }
+
+        #[unsafe(method(isSecureTextEntry))]
+        fn is_secure_text_entry(&self) -> bool {
+            text_input::traits().5
+        }
+    }
+
+    // leaf patch: `insertText:` and `deleteBackward` edit the mirror when
+    // the application gave one (`text_input.rs`), and are keys otherwise.
     unsafe impl UIKeyInput for WinitView {
         #[unsafe(method(hasText))]
         fn has_text(&self) -> bool {
             let _entered = debug_span!("hasText").entered();
-            true
+            text_input::has_text()
         }
 
         #[unsafe(method(insertText:))]
         fn insert_text(&self, text: &NSString) {
             let _entered = debug_span!("insertText:").entered();
-            self.handle_insert_text(text)
+            text_input::insert_text(self, text)
         }
 
         #[unsafe(method(deleteBackward))]
         fn delete_backward(&self) {
             let _entered = debug_span!("deleteBackward").entered();
-            self.handle_delete_backward()
+            text_input::delete_backward(self)
+        }
+    }
+
+    // leaf patch: `UITextInput`, over the application's mirror
+    // (`text_input.rs`).
+    unsafe impl UITextInput for WinitView {
+        #[unsafe(method_id(textInRange:))]
+        fn text_in_range(&self, range: &UITextRange) -> Option<Retained<NSString>> {
+            text_input::text_in_range(range)
+        }
+
+        #[unsafe(method(replaceRange:withText:))]
+        fn replace_range(&self, range: &UITextRange, text: &NSString) {
+            let _entered = debug_span!("replaceRange:withText:").entered();
+            text_input::replace_range(self, range, text)
+        }
+
+        #[unsafe(method_id(selectedTextRange))]
+        fn selected_text_range(&self) -> Option<Retained<UITextRange>> {
+            text_input::selected_text_range(MainThreadMarker::from(self))
+        }
+
+        #[unsafe(method(setSelectedTextRange:))]
+        fn set_selected_text_range(&self, range: Option<&UITextRange>) {
+            let _entered = debug_span!("setSelectedTextRange:").entered();
+            text_input::set_selected_text_range(range)
+        }
+
+        #[unsafe(method_id(markedTextRange))]
+        fn marked_text_range(&self) -> Option<Retained<UITextRange>> {
+            text_input::marked_text_range(MainThreadMarker::from(self))
+        }
+
+        #[unsafe(method_id(markedTextStyle))]
+        fn marked_text_style(&self) -> Option<Retained<AnyObject>> {
+            None
+        }
+
+        #[unsafe(method(setMarkedTextStyle:))]
+        fn set_marked_text_style(&self, _style: Option<&AnyObject>) {}
+
+        #[unsafe(method(setMarkedText:selectedRange:))]
+        fn set_marked_text(&self, text: Option<&NSString>, selected: NSRange) {
+            let _entered = debug_span!("setMarkedText:selectedRange:").entered();
+            text_input::set_marked_text(text, selected)
+        }
+
+        #[unsafe(method(unmarkText))]
+        fn unmark_text(&self) {
+            let _entered = debug_span!("unmarkText").entered();
+            text_input::unmark_text()
+        }
+
+        #[unsafe(method_id(beginningOfDocument))]
+        fn beginning_of_document(&self) -> Retained<UITextPosition> {
+            text_input::beginning(MainThreadMarker::from(self))
+        }
+
+        #[unsafe(method_id(endOfDocument))]
+        fn end_of_document(&self) -> Retained<UITextPosition> {
+            text_input::end(MainThreadMarker::from(self))
+        }
+
+        #[unsafe(method_id(textRangeFromPosition:toPosition:))]
+        fn text_range_from(
+            &self,
+            from: &UITextPosition,
+            to: &UITextPosition,
+        ) -> Option<Retained<UITextRange>> {
+            text_input::range_between(MainThreadMarker::from(self), from, to)
+        }
+
+        #[unsafe(method_id(positionFromPosition:offset:))]
+        fn position_from_offset(
+            &self,
+            from: &UITextPosition,
+            offset: NSInteger,
+        ) -> Option<Retained<UITextPosition>> {
+            text_input::position_by(MainThreadMarker::from(self), from, offset)
+        }
+
+        #[unsafe(method_id(positionFromPosition:inDirection:offset:))]
+        fn position_from_direction(
+            &self,
+            from: &UITextPosition,
+            direction: NSInteger,
+            offset: NSInteger,
+        ) -> Option<Retained<UITextPosition>> {
+            text_input::position_toward(MainThreadMarker::from(self), from, direction, offset)
+        }
+
+        #[unsafe(method(comparePosition:toPosition:))]
+        fn compare_position(&self, a: &UITextPosition, b: &UITextPosition) -> NSComparisonResult {
+            text_input::compare(a, b)
+        }
+
+        #[unsafe(method(offsetFromPosition:toPosition:))]
+        fn offset_from(&self, from: &UITextPosition, to: &UITextPosition) -> NSInteger {
+            text_input::offset_between(from, to)
+        }
+
+        #[unsafe(method_id(inputDelegate))]
+        fn input_delegate(&self) -> Option<Retained<AnyObject>> {
+            text_input::input_delegate()
+        }
+
+        #[unsafe(method(setInputDelegate:))]
+        fn set_input_delegate(&self, delegate: Option<&AnyObject>) {
+            text_input::set_input_delegate(delegate)
+        }
+
+        #[unsafe(method_id(tokenizer))]
+        fn tokenizer(&self) -> Retained<UITextInputStringTokenizer> {
+            text_input::tokenizer(self)
+        }
+
+        #[unsafe(method_id(positionWithinRange:farthestInDirection:))]
+        fn position_within_range(
+            &self,
+            range: &UITextRange,
+            direction: NSInteger,
+        ) -> Option<Retained<UITextPosition>> {
+            text_input::farthest(MainThreadMarker::from(self), range, direction)
+        }
+
+        #[unsafe(method_id(characterRangeByExtendingPosition:inDirection:))]
+        fn character_range_extending(
+            &self,
+            from: &UITextPosition,
+            direction: NSInteger,
+        ) -> Option<Retained<UITextRange>> {
+            text_input::extending(MainThreadMarker::from(self), from, direction)
+        }
+
+        #[unsafe(method(baseWritingDirectionForPosition:inDirection:))]
+        fn base_writing_direction(&self, _at: &UITextPosition, _direction: NSInteger) -> NSInteger {
+            // `NSWritingDirectionNatural`.
+            -1
+        }
+
+        #[unsafe(method(setBaseWritingDirection:forRange:))]
+        fn set_base_writing_direction(&self, _direction: NSInteger, _range: &UITextRange) {}
+
+        #[unsafe(method(firstRectForRange:))]
+        fn first_rect_for_range(&self, _range: &UITextRange) -> CGRect {
+            text_input::first_rect()
+        }
+
+        #[unsafe(method(caretRectForPosition:))]
+        fn caret_rect_for_position(&self, _at: &UITextPosition) -> CGRect {
+            text_input::caret_rect()
+        }
+
+        #[unsafe(method_id(selectionRectsForRange:))]
+        fn selection_rects_for_range(&self, _range: &UITextRange) -> Retained<NSArray<AnyObject>> {
+            text_input::selection_rects()
+        }
+
+        #[unsafe(method_id(closestPositionToPoint:))]
+        fn closest_position_to_point(&self, _point: CGPoint) -> Retained<UITextPosition> {
+            text_input::closest_position(MainThreadMarker::from(self))
+        }
+
+        #[unsafe(method_id(closestPositionToPoint:withinRange:))]
+        fn closest_position_within(
+            &self,
+            _point: CGPoint,
+            range: &UITextRange,
+        ) -> Option<Retained<UITextPosition>> {
+            text_input::closest_position_within(MainThreadMarker::from(self), range)
+        }
+
+        #[unsafe(method_id(characterRangeAtPoint:))]
+        fn character_range_at_point(&self, _point: CGPoint) -> Retained<UITextRange> {
+            text_input::character_range_at(MainThreadMarker::from(self))
+        }
+
+        #[unsafe(method_id(textInputView))]
+        fn text_input_view(&self) -> Retained<UIView> {
+            self.retain().into_super()
+        }
+
+        #[unsafe(method(beginFloatingCursorAtPoint:))]
+        fn begin_floating_cursor(&self, point: CGPoint) {
+            let _entered = debug_span!("beginFloatingCursorAtPoint:").entered();
+            text_input::floating(Floating::Began(text_input::point(point)))
+        }
+
+        #[unsafe(method(updateFloatingCursorAtPoint:))]
+        fn update_floating_cursor(&self, point: CGPoint) {
+            text_input::floating(Floating::Moved(text_input::point(point)))
+        }
+
+        #[unsafe(method(endFloatingCursor))]
+        fn end_floating_cursor(&self) {
+            let _entered = debug_span!("endFloatingCursor").entered();
+            text_input::floating(Floating::Ended)
         }
     }
 );
@@ -380,7 +615,15 @@ impl WinitView {
             this.setContentScaleFactor(scale_factor as _);
         }
 
+        // leaf patch: the view the keyboard edits through (`text_input.rs`).
+        text_input::adopt(&this);
+
         this
+    }
+
+    /// leaf patch: the window, for `text_input.rs`.
+    pub(crate) fn winit_window(&self) -> Option<Retained<WinitUIWindow>> {
+        self.window()
     }
 
     fn window(&self) -> Option<Retained<WinitUIWindow>> {
@@ -682,7 +925,7 @@ impl WinitView {
         }
     }
 
-    fn handle_insert_text(&self, text: &NSString) {
+    pub(crate) fn handle_insert_text(&self, text: &NSString) {
         let window = self.window().unwrap();
         let window_id = window.id();
         let mtm = MainThreadMarker::new().unwrap();
@@ -721,7 +964,7 @@ impl WinitView {
         );
     }
 
-    fn handle_delete_backward(&self) {
+    pub(crate) fn handle_delete_backward(&self) {
         let window = self.window().unwrap();
         let window_id = window.id();
         let mtm = MainThreadMarker::new().unwrap();

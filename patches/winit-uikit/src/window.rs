@@ -395,22 +395,28 @@ impl Inner {
         let mut current_caps = self.ime_capabilities.lock().unwrap();
         match request {
             ImeRequest::Enable(enable) => {
-                let (capabilities, _) = enable.into_raw();
+                let (capabilities, data) = enable.into_raw();
                 if current_caps.is_some() {
                     return Err(ImeRequestError::AlreadyEnabled);
                 }
                 *current_caps = Some(capabilities);
+                // leaf patch: where the caret is, for `UITextInput`'s rects.
+                crate::text_input::set_area(&self.view, &data);
 
                 self.view.becomeFirstResponder();
             },
-            ImeRequest::Update(_) => {
+            ImeRequest::Update(data) => {
                 if current_caps.is_none() {
                     return Err(ImeRequestError::NotEnabled);
                 }
+                // leaf patch: as on enabling.
+                crate::text_input::set_area(&self.view, &data);
             },
             ImeRequest::Disable => {
                 *current_caps = None;
                 self.view.resignFirstResponder();
+                // leaf patch: a composition ends with the keyboard.
+                crate::text_input::resigned();
             },
             _ => return Err(ImeRequestError::NotSupported),
         }

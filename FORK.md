@@ -238,7 +238,9 @@ published crates (`apps/diaryx/patches` there):
 And the winit backends dioxus-native pins, patched, in `patches/`:
 `winit-appkit` (the Mac's text input client answers about the text round the
 caret: accents, the emoji picker, dictation) and `winit-uikit` (the UIScene
-lifecycle iOS 27 requires), which came from leaf's `patches/`;
+lifecycle iOS 27 requires, and a `UITextInput` over an application's
+mirror of the text round the caret: compositions, autocorrection,
+dictation and the space bar's trackpad), which came from leaf's `patches/`;
 `winit-android` (`Ime` events an application's own input connection hands
 it, an event loop that ends with its activity, and hovers left to the
 window's views, for TalkBack's explore-by-touch), from Diaryx's Android
