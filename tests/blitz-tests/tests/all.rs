@@ -106,8 +106,9 @@ mod whitespace_modes;
 #[test]
 fn all_test_files_are_included() {
     let listed = include_str!("all.rs");
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests");
-    for entry in std::fs::read_dir(dir).unwrap() {
+    // From the package root, where a test runs: a path compiled in would tie
+    // the binary to one checkout.
+    for entry in std::fs::read_dir("tests").unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_none_or(|ext| ext != "rs") {
             continue;
