@@ -37,16 +37,20 @@ anyrender_svg = { git = "https://github.com/diaryx-org/blitz", branch = "leaf" }
 # Vello's shaders, patched (patches/vello_shaders/PATCH.md): no reads out of
 # bounds, for the iPhone 12 Pro; alone, as anyrender_vello
 vello_shaders = { git = "https://github.com/diaryx-org/blitz", branch = "leaf" }
+# wgpu's hardware layer, patched (patches/wgpu-hal/PATCH.md): a Mac window
+# covered, minimized or on another Space still gets its frames. Every app
+# that draws on macOS takes it; alone, as anyrender_vello
+wgpu-hal = { git = "https://github.com/diaryx-org/blitz", branch = "leaf" }
 # On Redox (Orbital): winit's backend with Orbital's HiDPI scale
 # (patches/winit-orbital/PATCH.md), and, for the `vello` feature on the GPU,
-# the four wgpu crates that build its GLES backend over Mesa's Orbital EGL
-# (patches/wgpu-hal/PATCH.md). Built only for Redox; patched everywhere, as
-# cargo cannot patch per target, where they are the published code.
+# wgpu-hal above with the three other wgpu crates that build its GLES backend
+# over Mesa's Orbital EGL (patches/wgpu-hal/PATCH.md). Built only for Redox;
+# patched everywhere, as cargo cannot patch per target, where they are the
+# published code.
 winit-orbital = { git = "https://github.com/diaryx-org/blitz", branch = "leaf" }
 wgpu = { git = "https://github.com/diaryx-org/blitz", branch = "leaf" }
 wgpu-core = { git = "https://github.com/diaryx-org/blitz", branch = "leaf" }
 wgpu-core-deps-windows-linux-android = { git = "https://github.com/diaryx-org/blitz", branch = "leaf" }
-wgpu-hal = { git = "https://github.com/diaryx-org/blitz", branch = "leaf" }
 # Or, with the `vello-gpu` feature (`vello-hybrid` before Blitz 0.3.0-beta.6), the four that draw emoji, backdrop
 # filters and color matrices with it (patches/*/PATCH.md)
 anyrender_vello_gpu = { git = "https://github.com/diaryx-org/blitz", branch = "leaf" }
@@ -284,6 +288,12 @@ And `vello_shaders`, from Diaryx's app: six reads of a workgroup array at
 now index `max(ix, 1u) - 1u`. An iPhone 12 Pro's first frame stopped on a
 GPU page fault in `tile_alloc` and the app stayed black. Vello compiles
 every stage unchecked, as published; the shaders no longer need checks.
+
+And `wgpu-hal`, from flower's Mac app: a window covered, minimized or on
+another Space still gets a frame when a drawable is free, where wgpu refused
+every such frame (its workaround for `nextDrawable` blocking). A document
+window opened behind another app's had drawn nothing at all until it was
+uncovered (`patches/wgpu-hal/PATCH.md`).
 
 And `anyrender_vello_gpu` and `glifo`, so that Blitz's default renderer
 (`vello-gpu`) draws a bitmap glyph, which every Apple Color Emoji is: from
