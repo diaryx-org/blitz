@@ -266,6 +266,11 @@ pub(crate) fn handle_pointermove(
         let (dx, dy) = state.update(time_ms, event.screen_x(), event.screen_y());
 
         let has_changed = doc.scroll_chain_by(Some(target), dx, dy);
+        // The page moved under the finger: the press is a scroll now, not a
+        // press the page should act on (a long press, say).
+        if has_changed {
+            cancel_press(doc, target, event);
+        }
         return has_changed;
     }
 
@@ -368,6 +373,24 @@ pub(crate) fn handle_pointermove(
     }
 
     changed
+}
+
+/// Take a finger's press for scrolling, as a browser does once a touch scrolls
+/// the page: the page gets a `pointercancel`, then none of the finger's pointer
+/// events until it lifts, and no click. Touch events carry on. The press it
+/// cancels is the one `pointerdown` went to, which is where the page listens.
+/// <https://w3c.github.io/pointerevents/#the-pointercancel-event>
+pub(crate) fn cancel_press(doc: &mut BaseDocument, target: NodeId, event: &BlitzPointerEvent) {
+    if !event.is_finger() || doc.cancelled_press == Some(event.id) {
+        return;
+    }
+    doc.cancelled_press = Some(event.id);
+    doc.unactive_node();
+    let target = doc
+        .mousedown_node_id
+        .filter(|id| doc.get_node(*id).is_some())
+        .unwrap_or(target);
+    doc.queue_ua_event(target, DomEventData::PointerCancel(event.clone()));
 }
 
 /// Record that the pointer has pressed, for counting clicks and detecting drags, and stop
@@ -574,7 +597,10 @@ pub(crate) fn handle_pointerup(
     // Don't dispatch click if we were doing a text selection drag or panning
     // the document with a touch. Nor for a prevented touch or pen: that may be a
     // prevented `touchend`, which does suppress the click.
-    let do_click = drag_mode == DragMode::None && (!default_prevented || event.is_mouse());
+    // Nor for a press the document took for scrolling ([`cancel_press`]).
+    let cancelled = doc.cancelled_press.take_if(|id| *id == event.id).is_some();
+    let do_click =
+        drag_mode == DragMode::None && !cancelled && (!default_prevented || event.is_mouse());
 
     // Repaint so a dragged scrollbar thumb drops its active styling, and
     // restart its fade-out delay now that the drag no longer holds it shown

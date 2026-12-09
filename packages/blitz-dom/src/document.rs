@@ -346,6 +346,10 @@ pub struct BaseDocument {
     /// `mousedown` was cancelled, or that landed on `user-select: none`, leaves it
     /// unset, so its drag cannot extend an earlier press's anchor.
     pub(crate) press_selects: bool,
+    /// The finger whose press the document took for scrolling: the page had a
+    /// `pointercancel` for it and gets no more of its pointer events, nor a
+    /// click, until it lifts.
+    pub(crate) cancelled_press: Option<BlitzPointerId>,
     /// The scrollbar thumb currently under the pointer, if any
     pub(crate) hovered_scrollbar: Option<crate::node::ScrollbarRef>,
     /// When each scroll container's overlay scrollbars were last shown
@@ -599,6 +603,7 @@ impl BaseDocument {
             drag_mode: DragMode::None,
             pointer_captures: SmallVec::new(),
             press_selects: false,
+            cancelled_press: None,
             hovered_scrollbar: None,
             scrollbar_activity: HashMap::new(),
             scroll_animation: ScrollAnimationState::None,
@@ -2111,6 +2116,7 @@ impl BaseDocument {
     pub(crate) fn begin_press(&mut self) {
         self.drag_mode = DragMode::None;
         self.press_selects = false;
+        self.cancelled_press = None;
     }
 
     /// A node's used `user-select`, as CSS UI 4 defines it: `auto` is its

@@ -500,8 +500,18 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
             };
         let target = ptr_event.target;
 
+        // A press the document took for scrolling has had its `pointercancel`: the
+        // page hears no more of it until the finger lifts, but its touch events,
+        // and its default actions (the scroll), carry on.
+        let cancelled = matches!(
+            ptr_event.data,
+            DomEventData::PointerMove(_) | DomEventData::PointerUp(_)
+        ) && self.doc.inner().cancelled_press == Some(data.id);
+
         let mut event_state = EventState::default();
-        event_state = self.run_handler_event(&mut ptr_event, event_state);
+        if !cancelled {
+            event_state = self.run_handler_event(&mut ptr_event, event_state);
+        }
         let mut default_prevented = is_default_prevented(&ptr_event, &event_state);
 
         // Generate the corresponding compatibility event (mouse events for the

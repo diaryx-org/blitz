@@ -14,7 +14,8 @@ pub(crate) use ime::handle_ime_event;
 use keyboard::{KeyboardOrTextInputEvent, handle_key_or_input_event};
 pub(crate) use pointer::DragMode;
 use pointer::{
-    handle_click, handle_pointerdown, handle_pointermove, handle_pointerup, record_pointerdown,
+    cancel_press, handle_click, handle_pointerdown, handle_pointermove, handle_pointerup,
+    record_pointerdown,
 };
 pub(crate) use queue::EventQueue;
 pub(crate) use wheel::WheelGesture;
@@ -251,7 +252,18 @@ pub(crate) fn handle_dom_event(
             // Do nothing (handled in PointerMove)
         }
         DomEventData::PointerDown(event) => {
+            // A finger that lands on a fling stops it, and that is all it does: it
+            // focuses nothing and is no press for the page, as on a phone.
+            let caught_fling = event.is_finger()
+                && matches!(
+                    doc.scroll_animation,
+                    crate::scrolling::ScrollAnimationState::Fling(_)
+                );
             record_pointerdown(doc, event.page_x(), event.page_y());
+            if caught_fling {
+                cancel_press(doc, target_node_id, event);
+                return;
+            }
             handle_pointerdown(
                 doc,
                 target_node_id,
