@@ -1173,23 +1173,37 @@ impl BaseDocument {
     /// hidden dialog whose content changed) stayed in its list, and showing
     /// the container laid out a node no longer in the slab.
     ///
-    /// A subtree is dropped root first, so a node whose parent has already
-    /// left the slab is going with everything round it, its layout parent
-    /// included: an anonymous block of that parent's is still in the slab
-    /// until the parent's teardown ends, but marking it dirty would walk up
-    /// to the parent that is gone.
+    /// A subtree is dropped root first, so a layout parent inside it has
+    /// usually left the slab already. The exception is an anonymous block of
+    /// a dropped node, which stays in the slab until that node's teardown
+    /// ends: it is going too, and marking it dirty would walk up to the owner
+    /// that is gone. A layout parent outside the subtree is not going: the
+    /// inline root or `display: contents` ancestor's container that laid out
+    /// a box nested deeper in the dropped subtree still lists it.
     fn forget_layout_child(&mut self, node_id: NodeId) {
         let Some(node) = self.nodes.get(node_id) else {
             return;
         };
-        if node.parent.is_some_and(|p| !self.nodes.contains_key(p)) {
-            return;
-        }
         let Some(parent_id) = node.layout_parent.get() else {
             return;
         };
         if parent_id == node_id {
             return;
+        }
+        // The node which owns the layout parent: itself, or for an anonymous
+        // block (whose `parent` is its owner) the nearest element above it.
+        let mut owner_id = parent_id;
+        loop {
+            let Some(owner) = self.nodes.get(owner_id) else {
+                return;
+            };
+            if !owner.is_anonymous() {
+                break;
+            }
+            let Some(next_id) = owner.parent else {
+                return;
+            };
+            owner_id = next_id;
         }
         let Some(parent) = self.nodes.get_mut(parent_id) else {
             return;
@@ -1338,6 +1352,23 @@ impl BaseDocument {
             }
         }
         node
+    }
+
+    /// Drop the layout children `node_id` was last constructed with, and the
+    /// anonymous blocks it made for them.
+    ///
+    /// For a node that box construction finds to have no box of its own any
+    /// more (`display: contents`, or an inline box of an inline formatting
+    /// context) but which had one: its children are now laid out by an
+    /// ancestor, and nothing rebuilds the list the node holds, which would go
+    /// on naming them, and later nodes that are gone.
+    pub(crate) fn discard_layout_children(&mut self, node_id: NodeId) {
+        let node = &mut self.nodes[node_id];
+        *node.layout_children.get_mut() = None;
+        *node.paint_children.get_mut() = None;
+        for anon_id in std::mem::take(&mut node.anonymous_blocks) {
+            self.deallocate_anonymous_block(anon_id);
+        }
     }
 
     /// Deallocate an anonymous block created in a previous construction

@@ -30,7 +30,7 @@ use crate::{
         damage::{ALL_DAMAGE, CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC},
         inline::build_inline_layout_into,
     },
-    node::TextBrush,
+    node::{NodeFlags, TextBrush},
 };
 
 impl BaseDocument {
@@ -179,7 +179,15 @@ impl BaseDocument {
         // Anonymous boxes are never skipped: damage marking walks the DOM
         // parent chain, which bypasses them, so a damaged descendant may be
         // reachable only through an undamaged anonymous box.
+        //
+        // Nor is a box that layout ran on this pass: a container lays its
+        // children out again when their size changes, which moves what is in
+        // them without damaging them. Such a box is always reached, since
+        // layout only runs on a box from its container's own layout.
+        let laid_out = self.nodes[node_id].flags.contains(NodeFlags::LAID_OUT);
+        self.nodes[node_id].flags.remove(NodeFlags::LAID_OUT);
         if !resolve_all
+            && !laid_out
             && !self.nodes[node_id].is_anonymous()
             && !self.nodes[node_id]
                 .damage()
@@ -331,8 +339,6 @@ impl BaseDocument {
     /// anonymous boxes.
     #[cfg(debug_assertions)]
     fn assert_layout_parents_consistent(&self) {
-        use crate::node::NodeFlags;
-
         for (parent_id, node) in self.nodes.iter() {
             if !node.flags.contains(NodeFlags::IS_IN_DOCUMENT) {
                 continue;

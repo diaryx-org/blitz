@@ -4,7 +4,8 @@
 //! runs through the same damage pipeline as incremental mode, so the two must
 //! produce identical layouts after any sequence of mutations. Each scenario
 //! below runs the same fixture + mutation sequence through one document of
-//! each mode and compares every node's `final_layout()` after each step.
+//! each mode and compares every node's `final_layout()` and scrollable overflow
+//! after each step.
 //!
 //! Comparison walks the DOM tree by tree position (children index and
 //! `::before`/`::after`) since node ids are not guaranteed to match across the
@@ -72,16 +73,23 @@ fn describe(doc: &HtmlDocument, node_id: NodeId) -> String {
     }
 }
 
-/// Location and size of the node's box. Text and comment nodes do not
+/// Location, size and scrollable overflow of the node's box. Text and comment nodes do not
 /// participate in layout (their text is laid out by the enclosing inline
 /// root, whose box is compared instead) and yield `None`.
-fn layout_of(doc: &HtmlDocument, node_id: NodeId) -> Option<(f32, f32, f32, f32)> {
+fn layout_of(doc: &HtmlDocument, node_id: NodeId) -> Option<(f32, f32, f32, f32, [f64; 4])> {
     let node = doc.get_node(node_id).unwrap();
     if node.element_data().is_none() && !node.is_anonymous() {
         return None;
     }
     let l = node.final_layout();
-    Some((l.location.x, l.location.y, l.size.width, l.size.height))
+    let o = node.scrollable_overflow();
+    Some((
+        l.location.x,
+        l.location.y,
+        l.size.width,
+        l.size.height,
+        [o.x0, o.y0, o.x1, o.y1],
+    ))
 }
 
 fn assert_node_eq(
