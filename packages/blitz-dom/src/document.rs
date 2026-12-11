@@ -1354,6 +1354,23 @@ impl BaseDocument {
         node
     }
 
+    /// Drop the layout children `node_id` was last constructed with, and the
+    /// anonymous blocks it made for them.
+    ///
+    /// For a node that box construction finds to have no box of its own any
+    /// more (`display: contents`, or an inline box of an inline formatting
+    /// context) but which had one: its children are now laid out by an
+    /// ancestor, and nothing rebuilds the list the node holds, which would go
+    /// on naming them, and later nodes that are gone.
+    pub(crate) fn discard_layout_children(&mut self, node_id: NodeId) {
+        let node = &mut self.nodes[node_id];
+        *node.layout_children.get_mut() = None;
+        *node.paint_children.get_mut() = None;
+        for anon_id in std::mem::take(&mut node.anonymous_blocks) {
+            self.deallocate_anonymous_block(anon_id);
+        }
+    }
+
     /// Deallocate an anonymous block created in a previous construction
     /// round, along with any anonymous blocks nested within it.
     pub(crate) fn deallocate_anonymous_block(&mut self, anon_id: NodeId) {

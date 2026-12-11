@@ -1112,6 +1112,12 @@ impl Node {
         matches!(self.data, NodeData::Element { .. })
     }
 
+    /// Whether the node holds layout children (or anonymous blocks for
+    /// them) from being constructed as a box.
+    pub(crate) fn has_layout_children(&self) -> bool {
+        self.layout_children.borrow().is_some() || !self.anonymous_blocks.is_empty()
+    }
+
     pub fn is_anonymous(&self) -> bool {
         matches!(self.data, NodeData::AnonymousBlock { .. })
     }

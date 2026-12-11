@@ -14,6 +14,7 @@ mod anonymous_block_restyle;
 mod anonymous_block_transform;
 mod autofocus_attribute;
 mod background_size;
+mod boxless_layout_children;
 mod br_trailing_line;
 mod button_alignment;
 mod checked_attribute;
