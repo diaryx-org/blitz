@@ -141,6 +141,7 @@ pub use render::{
 pub use render::{WebGlPendingProbe, WebGlProbeError, WebGlProbeOperation, WebGlProbeStatus};
 #[cfg(all(feature = "wgpu", feature = "probe"))]
 pub use render::{WgpuPendingProbe, WgpuProbeError, WgpuProbeStatus};
+pub use filter::Lens;
 pub use resources::Resources;
 pub use scene::{LayersConfig, MemorySettings, RenderSettings, Scene};
 #[cfg(feature = "text")]

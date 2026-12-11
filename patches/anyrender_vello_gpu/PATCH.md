@@ -80,6 +80,27 @@ vello_common filter graph, skipping a step vello_gpu cannot draw;
 a filter layer to is still the first step's, which for a CSS filter is every
 step's.
 
+## Glass
+
+anyrender has no effect for glass, and its filter types are published, so a
+backdrop filter asks for a lens (`patches/vello_gpu/PATCH.md`) with the two
+SVG primitives a page would build one from, which nothing drew before: a
+`DisplacementMap` (`scale`: the refraction) and a `SpecularLighting`
+(`surface_scale`: the bezel; `specular_constant`: the highlight;
+`kernel_unit_length`: the dispersion). `backdrop_lens`
+(`src/common/filters.rs`) reads them back and takes the pane from the
+layer's clip: a rounded rectangle if the clip is one (`blitz-paint` passes
+one for glass), else its bounding box. Both scene painters pass it to
+`push_layer_with_backdrop`.
+
+## Into an image
+
+`VelloGpuImageRenderer` (`src/wgpu/image_renderer.rs`) is anyrender's
+`ImageRenderer` over vello_gpu and wgpu_context's `BufferRenderer`: a scene
+drawn on the GPU with no window and read back as RGBA, so that what only
+this renderer draws (backdrops, glass) can be looked at and tested without
+one. Not on wasm, which cannot block for a device.
+
 ## What it does not do
 
 The atlas grows to 8 pages of 4096 × 4096; a bitmap glyph that finds none

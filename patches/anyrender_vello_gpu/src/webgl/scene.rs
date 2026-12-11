@@ -228,6 +228,10 @@ impl PaintScene for WebGlScenePainter<'_> {
             None => (None, None),
         };
         // PATCH(diaryx): the backdrop, which vello_gpu draws through the layer's own clip path.
+        // A lens the backdrop is seen through, which it may ask for with no filter besides.
+        let lens = backdrop_filter
+            .as_deref()
+            .and_then(|filter| crate::common::backdrop_lens(filter, clip));
         let backdrop_filter = backdrop_filter
             .as_deref()
             .and_then(crate::common::convert_filter);
@@ -242,7 +246,7 @@ impl PaintScene for WebGlScenePainter<'_> {
             self.scene
                 .push_clip_path(&clip.into_path(DEFAULT_TOLERANCE));
         }
-        if backdrop_filter.is_some() {
+        if backdrop_filter.is_some() || lens.is_some() {
             self.scene.push_layer_with_backdrop(
                 Some(&clip.into_path(DEFAULT_TOLERANCE)),
                 Some(blend.into()),
@@ -250,6 +254,7 @@ impl PaintScene for WebGlScenePainter<'_> {
                 None,
                 filter,
                 backdrop_filter,
+                lens,
             );
         } else {
             self.scene

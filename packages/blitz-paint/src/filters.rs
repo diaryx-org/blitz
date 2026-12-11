@@ -6,6 +6,8 @@ pub(crate) use style::computed_values::filter::single_value::T as StyloFilter;
 use style::properties::ComputedValues;
 
 use anyrender::filters::color_transformation::ColorMatrix;
+use anyrender::filters::displacement::{ColorChannel, DisplacementMapFilter};
+use anyrender::filters::lighting::{DistantLightSource, LightSource, SpecularLightingFilter};
 use anyrender::filters::{Filter, FilterEffect};
 use kurbo::Rect;
 
@@ -39,6 +41,73 @@ pub(crate) fn convert_filters(
     }
 
     (!effects.is_empty()).then(|| Filter::linear_list(effects, bounds))
+}
+
+/// The glass an element's backdrop is seen through, as `--blitz-glass` gives it, for the end
+/// of its backdrop filter.
+///
+/// ```css
+/// backdrop-filter: blur(3px) saturate(1.6);
+/// --blitz-glass: 28px 18px 0.7 0.06; /* refraction, bezel, highlight, dispersion */
+/// ```
+///
+/// The element's border box is a pane of glass, flat but for a bevel `bezel` wide inside its
+/// edge. The bevel bends what is under the pane toward its middle, by up to `refraction` at
+/// the edge, and its rim catches a light `highlight` bright, from 0 to 1 (0.6 if left out).
+/// `dispersion`, 0 if left out, is how far red and blue part from green there, as a share of
+/// the bend. A renderer that draws no glass draws the backdrop filter without it.
+///
+/// anyrender has no effect for glass, so it is carried as the two SVG primitives a page would
+/// build it from, a displacement map and a specular light, whose map and lit surface are the
+/// pane's own bevel (anyrender_vello_gpu's `backdrop_lens` reads them back).
+///
+/// A custom property is inherited, so one the parent holds the same is taken as inherited,
+/// not set, and gives no glass.
+pub(crate) fn glass_effects(
+    styles: &ComputedValues,
+    parent_styles: Option<&ComputedValues>,
+) -> Vec<FilterEffect> {
+    let value = |styles: &ComputedValues| {
+        styles
+            .custom_properties()
+            .get_for_cssom(&Atom::from("blitz-glass"))
+            .map(|value| value.to_variable_value().css.trim().to_owned())
+    };
+    let Some(glass) = value(styles) else {
+        return Vec::new();
+    };
+    if parent_styles.is_some_and(|parent| value(parent).as_ref() == Some(&glass)) {
+        return Vec::new();
+    }
+
+    let numbers: Vec<f32> = glass
+        .split_whitespace()
+        .map_while(|part| part.strip_suffix("px").unwrap_or(part).parse().ok())
+        .collect();
+    let (Some(&refraction), Some(&bezel)) = (numbers.first(), numbers.get(1)) else {
+        return Vec::new();
+    };
+    let highlight = numbers.get(2).copied().unwrap_or(0.6);
+    let dispersion = numbers.get(3).copied().unwrap_or(0.0);
+
+    vec![
+        FilterEffect::DisplacementMap(DisplacementMapFilter {
+            scale: refraction,
+            x_channel: ColorChannel::Red,
+            y_channel: ColorChannel::Green,
+        }),
+        FilterEffect::SpecularLighting(SpecularLightingFilter {
+            surface_scale: bezel,
+            specular_constant: highlight,
+            specular_exponent: 1.0,
+            kernel_unit_length: dispersion,
+            light_source: LightSource::Distant(DistantLightSource {
+                azimuth: 225.0,
+                elevation: 45.0,
+            }),
+            lighting_color: color::palette::css::WHITE,
+        }),
+    ]
 }
 
 /// The id a `url(#id)` in the custom property names, if it holds one.

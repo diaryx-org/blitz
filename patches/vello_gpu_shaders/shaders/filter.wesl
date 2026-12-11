@@ -83,6 +83,102 @@ fn apply_color_matrix(texel_offset: u32, color: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(out.rgb * out.a, out.a);
 }
 
+// PATCH(diaryx): the source seen through the filter's lens, after any other passes of the
+// filter and before its color matrix.
+const PASS_LENS: u32 = 14u;
+
+// PATCH(diaryx): the header's bits for what follows a filter's own record. Keep in sync with
+// `HAS_COLOR_MATRIX_MASK` and `HAS_LENS_MASK` in vello_gpu/src/filter.rs.
+const HAS_COLOR_MATRIX_BIT: u32 = 1u << 20u;
+
+// The index of refraction of the lens's glass.
+const LENS_IOR: f32 = 1.5;
+// The tangent of the most a ray is bent, where the bevel stands upright: it meets the glass at
+// a right angle to the normal and leaves at the critical angle.
+const LENS_MAX_BEND: f32 = 1.118034;
+
+/// PATCH(diaryx): the source at `coord`, a point in pixels from the source's origin, between
+/// pixels where it falls there. Points beyond the source read its edge.
+fn sample_source_linear(
+    source_origin: vec2<u32>,
+    source_size: vec2<u32>,
+    coord: vec2<f32>,
+) -> vec4<f32> {
+    let inside = clamp(coord, vec2<f32>(0.5), vec2<f32>(source_size) - vec2<f32>(0.5));
+    let uv = (vec2<f32>(source_origin) + inside) / vec2<f32>(textureDimensions(source_texture));
+    return textureSampleLevel(source_texture, linear_sampler, uv, 0.0);
+}
+
+/// PATCH(diaryx): the source seen through the filter's lens (`GpuLens` in
+/// vello_gpu/src/filter.rs): a rounded rectangle of glass, flat in the middle, its rim a convex
+/// bevel `bezel` wide.
+///
+/// The bevel's height across its width is a squircle's, `(1 - (1 - t)^4)^(1/4)`, upright at the
+/// edge and level where it meets the flat. A ray straight down through it is bent toward the
+/// normal by Snell's law, so each pixel of the bevel shows the source from further in, by up to
+/// `refraction` at the edge: the rim holds a squeezed picture of what is under the pane, and
+/// nothing from outside it is read. Red and blue are bent a little more and less than green.
+/// The rim's outermost pixels catch a light from the top left, and its reflection opposite.
+fn apply_lens(
+    texel_offset: u32,
+    source_origin: vec2<u32>,
+    source_size: vec2<u32>,
+    rel_coord: vec2<f32>,
+) -> vec4<f32> {
+    let header = load_filter_texel(texel_offset, 0u).x;
+    let at = COLOR_MATRIX_TEXEL + select(0u, 8u, (header & HAS_COLOR_MATRIX_BIT) != 0u);
+    let rect = bitcast<vec4<f32>>(load_filter_texel(texel_offset, at));
+    // The radius, the bezel, the refraction and the highlight.
+    let shape = bitcast<vec4<f32>>(load_filter_texel(texel_offset, at + 1u));
+    let dispersion = bitcast<f32>(load_filter_texel(texel_offset, at + 2u).x);
+
+    let pos = rel_coord + vec2<f32>(0.5);
+    let half_size = (rect.zw - rect.xy) * 0.5;
+    let short_half = min(half_size.x, half_size.y);
+    let bezel = min(shape.y, short_half);
+    let flat = sample_source_linear(source_origin, source_size, pos);
+    if bezel <= 0.0 {
+        return flat;
+    }
+
+    // How deep in the pane the pixel is, and which way is out. The bevel follows corners no
+    // tighter than itself, so that it turns a square corner smoothly.
+    let p = pos - (rect.xy + half_size);
+    let radius = min(max(shape.x, bezel), short_half);
+    let q = abs(p) - half_size + vec2<f32>(radius);
+    let depth = radius - length(max(q, vec2<f32>(0.0))) - min(max(q.x, q.y), 0.0);
+    if depth <= 0.0 || depth >= bezel {
+        return flat;
+    }
+    var outward = vec2<f32>(0.0, 1.0);
+    if q.x > 0.0 && q.y > 0.0 {
+        outward = normalize(q);
+    } else if q.x > q.y {
+        outward = vec2<f32>(1.0, 0.0);
+    }
+    outward *= select(vec2<f32>(-1.0), vec2<f32>(1.0), p >= vec2<f32>(0.0));
+
+    let u = 1.0 - depth / bezel;
+    let u3 = u * u * u;
+    let slope = u3 / pow(max(1.0 - u3 * u, 0.0001), 0.75);
+    let incidence = atan(slope);
+    let bend = tan(incidence - asin(sin(incidence) / LENS_IOR)) / LENS_MAX_BEND;
+    let shift = -outward * shape.z * bend;
+
+    var color = sample_source_linear(source_origin, source_size, pos + shift);
+    if dispersion > 0.0 {
+        color.r = sample_source_linear(source_origin, source_size, pos + shift * (1.0 + dispersion)).r;
+        color.b = sample_source_linear(source_origin, source_size, pos + shift * (1.0 - dispersion)).b;
+    }
+
+    // The light: a line on the rim's outermost pixels, brightest where the rim faces the light
+    // or faces away from it, and a faint sheen across the rest of the bevel.
+    let facing = abs(dot(outward, vec2<f32>(-0.70710678, -0.70710678)));
+    let line = 1.0 - smoothstep(0.0, max(1.5, bezel * 0.08), depth);
+    let light = shape.w * (line * (0.2 + 0.8 * facing * facing) + 0.12 * u3 * facing);
+    return color + (vec4<f32>(1.0) - color) * clamp(light, 0.0, 1.0);
+}
+
 // Keep in sync with FILTER_ATLAS_PADDING in vello_gpu/src/filter.rs.
 const FILTER_ATLAS_PADDING: u32 = 6u;
 
@@ -96,7 +192,9 @@ const FILTER_ATLAS_PADDING: u32 = 6u;
 //   bits [18:19] = n_linear_taps_y (2 bits, only for blur filters)
 //   bit  [20]    = has_color_matrix (PATCH(diaryx): a color matrix follows the filter's own
 //                  record), only read on the CPU side.
-//   bits [21:32] = reserved for future use
+//   bit  [21]    = has_lens (PATCH(diaryx): a lens follows the filter's own record and its
+//                  color matrix), only read on the CPU side.
+//   bits [22:32] = reserved for future use
 
 fn load_filter_texel(texel_offset: u32, texel_index: u32) -> vec4<u32> {
     let w = textureDimensions(filter_data).x;
@@ -383,6 +481,9 @@ fn fs_main(
         }
         case PASS_COLOR_MATRIX {
             return apply_color_matrix(filter_data_offset, sample_source(source_origin, rel_coord));
+        }
+        case PASS_LENS {
+            return apply_lens(filter_data_offset, source_origin, source_size, rel_coord);
         }
         // Shouldn't be reached.
         default { return vec4<f32>(0.0); }
