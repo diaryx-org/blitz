@@ -5,6 +5,7 @@
 
 #[cfg(feature = "text")]
 use crate::Resources;
+use crate::filter::Lens;
 #[cfg(feature = "text")]
 use crate::text::GlyphRunBuilder;
 use alloc::vec;
@@ -265,7 +266,8 @@ pub struct Scene {
     /// SIMD level used for strip generation.
     level: Level,
     /// PATCH(diaryx): the backdrop filter of each recorded layer that has one, by layer id.
-    pub(crate) backdrops: Vec<(u32, FilterData)>,
+    /// A filter, a lens the filtered backdrop is seen through, or both.
+    pub(crate) backdrops: Vec<(u32, Option<FilterData>, Option<Lens>)>,
 }
 
 impl Scene {
@@ -813,6 +815,10 @@ impl Scene {
     /// The layer's own content is drawn over it as usual. A backdrop at the root renders the root
     /// into an intermediate layer, as a non-default blend there does, so that it can be read.
     /// Without a clip path there is no area to show the backdrop in, and none is drawn.
+    ///
+    /// With a `lens`, the backdrop is seen through that pane of glass, after the filter if
+    /// there is one: bent at its rim and lit there.
+    #[expect(clippy::too_many_arguments, reason = "a layer's own, and its backdrop's two")]
     pub fn push_layer_with_backdrop(
         &mut self,
         clip_path: Option<&BezPath>,
@@ -821,15 +827,20 @@ impl Scene {
         mask: Option<Mask>,
         filter: Option<Filter>,
         backdrop_filter: Option<Filter>,
+        lens: Option<Lens>,
     ) {
         // The transform the layer's own content and clip are drawn with.
+        let transform = self.effective_path_transform();
         let backdrop = backdrop_filter
             .filter(|_| clip_path.is_some())
-            .map(|filter| FilterData::new(filter, self.effective_path_transform()));
+            .map(|filter| FilterData::new(filter, transform));
+        let lens = lens
+            .filter(|_| clip_path.is_some())
+            .map(|lens| lens.transformed(&transform));
         let id = u32::try_from(self.recorder.layers.len()).unwrap();
         self.push_layer(clip_path, blend_mode, opacity, mask, filter);
 
-        if let Some(backdrop) = backdrop {
+        if backdrop.is_some() || lens.is_some() {
             if self.recorder.layers[id as usize].depth == 1 {
                 // The user's surface cannot be sampled.
                 self.recorder.root_is_blend_target = true;
@@ -842,7 +853,7 @@ impl Scene {
                     .largest_filter_layer_size
                     .map_or(scene_size, |size| size.max(scene_size)),
             );
-            self.backdrops.push((id, backdrop));
+            self.backdrops.push((id, backdrop, lens));
         }
     }
 

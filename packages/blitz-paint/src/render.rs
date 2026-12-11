@@ -14,7 +14,7 @@ use super::kurbo_css::CssBox;
 use crate::blend::convert_blend_mode;
 use crate::color::{Color, ToColorColor};
 use crate::debug_overlay::render_debug_overlay;
-use crate::filters::convert_filters;
+use crate::filters::{convert_filters, glass_effects};
 use crate::kurbo_css::NonUniformRoundedRectRadii;
 use crate::layers::LayerManager;
 use crate::sizing::compute_object_fit;
@@ -680,7 +680,22 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     "blitz-backdrop-filter",
                     self.dom,
                     border_box,
-                )
+                );
+                // Glass the backdrop is seen through (`--blitz-glass`), after its filter.
+                let glass =
+                    glass_effects(&styles, parent_styles.as_deref().map(|styles| &**styles));
+                let is_glass = !glass.is_empty();
+                let backdrop_filter = if is_glass {
+                    let mut steps: Vec<_> = backdrop_filter
+                        .iter()
+                        .flat_map(|filter| filter.nodes())
+                        .map(|node| node.effect.clone())
+                        .collect();
+                    steps.extend(glass);
+                    Some(anyrender::filters::Filter::linear_list(steps, border_box))
+                } else {
+                    backdrop_filter
+                }
                 .map(Arc::new);
 
                 // Adjust effect layer clip by filter expansion area
@@ -705,83 +720,116 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 // A backdrop shows through the border box itself, round corners and all. A
                 // layer with a filter must reach as far as the filter spreads, so it keeps the
                 // expanded rectangle, and a backdrop with it shows square corners.
-                let effect_layer_clip: BezPath = if backdrop_filter.is_some() && filter.is_none() {
+                let backdrop_only = backdrop_filter.is_some() && filter.is_none();
+                let effect_layer_clip: BezPath = if backdrop_only {
                     cx.frame.border_box_path()
                 } else {
                     effect_layer_clip.to_path(0.1)
                 };
+                // Glass is a rounded rectangle to its renderer, which reads the pane's shape
+                // from the clip: the border box with circles for corners, each of its radius's
+                // smaller axis.
+                let glass_pane = (is_glass && backdrop_only).then(|| {
+                    let radii = cx.frame.border_radii;
+                    let circle = |corner: Vec2| corner.x.min(corner.y);
+                    kurbo::RoundedRect::from_rect(
+                        cx.frame.border_box,
+                        kurbo::RoundedRectRadii::new(
+                            circle(radii.top_left),
+                            circle(radii.top_right),
+                            circle(radii.bottom_right),
+                            circle(radii.bottom_left),
+                        ),
+                    )
+                });
 
                 // Opacity/Filter layer if box has opacity or a filter.
                 // Clipped to border-box as it needs to include the background and borders.
-                self.layer_manager.maybe_with_layer(
-                    scene,
-                    has_opacity || filter.is_some() || backdrop_filter.is_some(),
-                    BlendMode::default(),
-                    opacity,
-                    cx.transform,
-                    &effect_layer_clip,
-                    filter,
-                    backdrop_filter,
-                    |scene| {
-                        if paints_own_box {
-                            cx.draw_background(scene);
-                            cx.draw_inset_box_shadow(scene);
-                        }
-                        cx.draw_table_row_backgrounds(scene);
-                        cx.draw_table_borders(scene);
-                        if paints_own_box {
-                            cx.draw_border(scene);
-                        }
-                        cx.stroke_devtools(scene);
+                let effect_layer_wanted =
+                    has_opacity || filter.is_some() || backdrop_filter.is_some();
+                let effect_layer_pushed = match &glass_pane {
+                    Some(pane) => self.layer_manager.maybe_push_layer(
+                        scene,
+                        effect_layer_wanted,
+                        BlendMode::default(),
+                        opacity,
+                        cx.transform,
+                        pane,
+                        filter,
+                        backdrop_filter,
+                    ),
+                    None => self.layer_manager.maybe_push_layer(
+                        scene,
+                        effect_layer_wanted,
+                        BlendMode::default(),
+                        opacity,
+                        cx.transform,
+                        &effect_layer_clip,
+                        filter,
+                        backdrop_filter,
+                    ),
+                };
+                {
+                    if paints_own_box {
+                        cx.draw_background(scene);
+                        cx.draw_inset_box_shadow(scene);
+                    }
+                    cx.draw_table_row_backgrounds(scene);
+                    cx.draw_table_borders(scene);
+                    if paints_own_box {
+                        cx.draw_border(scene);
+                    }
+                    cx.stroke_devtools(scene);
 
-                        // TODO: allow layers with opacity to be unclipped (overflow: visible)
-                        let clip = if is_text_input {
-                            &cx.frame.text_input_clip_shape()
-                        } else {
-                            &overflow_clip_shape(&cx.frame, clipped_axes)
-                        };
+                    // TODO: allow layers with opacity to be unclipped (overflow: visible)
+                    let clip = if is_text_input {
+                        &cx.frame.text_input_clip_shape()
+                    } else {
+                        &overflow_clip_shape(&cx.frame, clipped_axes)
+                    };
 
-                        // Clip layer if box requires clipping. Opacity set to 1.0
-                        self.layer_manager.maybe_with_layer(
-                            scene,
-                            should_clip,
-                            BlendMode::default(),
-                            1.0, // opacity
-                            cx.transform,
-                            clip,
-                            None,
-                            None,
-                            |scene| {
-                                // Now that background has been drawn, offset pos and cx in order to draw our contents scrolled
-                                let content_position = Point {
-                                    x: content_position.x - node.scroll_offset().x,
-                                    y: content_position.y - node.scroll_offset().y,
-                                };
+                    // Clip layer if box requires clipping. Opacity set to 1.0
+                    self.layer_manager.maybe_with_layer(
+                        scene,
+                        should_clip,
+                        BlendMode::default(),
+                        1.0, // opacity
+                        cx.transform,
+                        clip,
+                        None,
+                        None,
+                        |scene| {
+                            // Now that background has been drawn, offset pos and cx in order to draw our contents scrolled
+                            let content_position = Point {
+                                x: content_position.x - node.scroll_offset().x,
+                                y: content_position.y - node.scroll_offset().y,
+                            };
 
-                                cx.transform = self.scrolled_transform(node, cx.transform);
-                                cx.draw_image(scene);
-                                #[cfg(feature = "svg")]
-                                cx.draw_svg(scene);
-                                #[cfg(feature = "custom-widget")]
-                                cx.draw_custom_widget(scene);
-                                cx.draw_sub_document(scene);
-                                cx.draw_input(scene);
-                                cx.draw_text_input_text(scene, content_position);
-                                cx.draw_inline_layout(scene, content_position);
-                                cx.draw_marker(scene, content_position);
-                                cx.draw_children(scene, cx.transform, child_clip_rect);
-                            },
-                        );
+                            cx.transform = self.scrolled_transform(node, cx.transform);
+                            cx.draw_image(scene);
+                            #[cfg(feature = "svg")]
+                            cx.draw_svg(scene);
+                            #[cfg(feature = "custom-widget")]
+                            cx.draw_custom_widget(scene);
+                            cx.draw_sub_document(scene);
+                            cx.draw_input(scene);
+                            cx.draw_text_input_text(scene, content_position);
+                            cx.draw_inline_layout(scene, content_position);
+                            cx.draw_marker(scene, content_position);
+                            cx.draw_children(scene, cx.transform, child_clip_rect);
+                        },
+                    );
 
-                        // Overlay scrollbars, drawn unscrolled above the
-                        // clipped content.
-                        #[cfg(feature = "scrollbars")]
-                        {
-                            cx.transform = unscrolled_transform;
-                            cx.draw_scrollbars(scene);
-                        }
-                    },
-                );
+                    // Overlay scrollbars, drawn unscrolled above the
+                    // clipped content.
+                    #[cfg(feature = "scrollbars")]
+                    {
+                        cx.transform = unscrolled_transform;
+                        cx.draw_scrollbars(scene);
+                    }
+                }
+                self.layer_manager
+                    .maybe_pop_layer(scene, effect_layer_pushed);
 
                 // Apply the CSS `mask` (if any) to the content drawn above
                 cx.transform = unscrolled_transform;

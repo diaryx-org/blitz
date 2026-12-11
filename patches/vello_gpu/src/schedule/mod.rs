@@ -134,7 +134,7 @@ use self::round::{
     BlendOp, FilterOp, FilterTextureRegions, Round, RoundStage, Rounds, SchedulePoint,
 };
 use crate::draw::{Draw, DrawBuffers, DrawBuilder, DrawState, RectU16Ext};
-use crate::filter::{FilterContext, FilterPassPlan, PreparedGpuFilter};
+use crate::filter::{FilterContext, FilterPassPlan, GpuLens, Lens, PreparedGpuFilter};
 use crate::paint::PaintResolver;
 use crate::scene::RecordedDraw;
 use crate::schedule::allocate::AllocatedTextureRegion;
@@ -145,6 +145,8 @@ use crate::target::{
 use crate::{IntermediateTextureError, RenderError, Scene, blend::BlendStrip};
 use alloc::vec::Vec;
 use vello_common::filter::{FilterData, FilterLayerPlacement};
+use vello_common::filter_effects::{Filter, FilterPrimitive};
+use vello_common::kurbo::Affine;
 use vello_common::geometry::{RectU16, SizeU16};
 use vello_common::peniko::BlendMode;
 use vello_common::record::{CommandRecorder, LayerProps, Node, RecordedLayer, RecordedLayerKind};
@@ -288,7 +290,7 @@ struct Scheduler<'a, 'p> {
     /// Reusable buffers populated while constructing the schedule.
     storage: &'p mut ScheduleStorage,
     /// PATCH(diaryx): the backdrop filter of each recorded layer that has one, by layer id.
-    backdrops: &'a [(u32, FilterData)],
+    backdrops: &'a [(u32, Option<FilterData>, Option<Lens>)],
 }
 
 impl<'a, 'p> Scheduler<'a, 'p> {
@@ -302,7 +304,7 @@ impl<'a, 'p> Scheduler<'a, 'p> {
         paint_resolver: PaintResolver<'a>,
         texture_size: SizeU16,
         storage: &'p mut ScheduleStorage,
-        backdrops: &'a [(u32, FilterData)],
+        backdrops: &'a [(u32, Option<FilterData>, Option<Lens>)],
     ) -> Self {
         Self {
             recorder,
@@ -847,7 +849,8 @@ impl<'a, 'p> Scheduler<'a, 'p> {
     ) -> Result<(), RenderError> {
         // Both outlive the scheduler's own borrow.
         let (backdrops, recorder) = (self.backdrops, self.recorder);
-        let Some((_, filter_data)) = backdrops.iter().find(|(id, _)| *id == layer_id) else {
+        let Some((_, filter_data, lens)) = backdrops.iter().find(|(id, ..)| *id == layer_id)
+        else {
             return Ok(());
         };
         let props = &recorder.layers[layer_id as usize].props;
@@ -856,20 +859,34 @@ impl<'a, 'p> Scheduler<'a, 'p> {
         };
 
         let parent_region = parent_state.draw_state.target;
-        let read_bbox = clip_path
-            .bbox
-            .expand(filter_data.filter_padding)
-            .intersect(parent_region.layer_bbox);
+        // A lens reads only from under its own pane: its bevel bends toward the middle.
+        let read_bbox = match filter_data {
+            Some(filter_data) => clip_path.bbox.expand(filter_data.filter_padding),
+            None => clip_path.bbox,
+        }
+        .intersect(parent_region.layer_bbox);
         if read_bbox.is_empty() || clip_path.bbox.intersect(read_bbox).is_empty() {
             return Ok(());
         }
 
         // Only the padding the allocation takes depends on the kind; the placement is unused.
+        // A lens alone takes a filter's padding too, of a filter that spreads nowhere.
         let kind = RecordedLayerKind::Filter {
-            filter_data: filter_data.clone(),
+            filter_data: filter_data.clone().unwrap_or_else(|| {
+                FilterData::new(
+                    Filter::from_primitive(FilterPrimitive::Offset { dx: 0.0, dy: 0.0 }),
+                    Affine::IDENTITY,
+                )
+            }),
             placement: FilterLayerPlacement::default(),
         };
-        let filter = self.storage.filter_context.push(filter_data);
+        let lens = lens
+            .as_ref()
+            .map(|lens| GpuLens::new(lens, (read_bbox.x0, read_bbox.y0)));
+        let filter = self
+            .storage
+            .filter_context
+            .push_with_lens(filter_data.as_ref(), lens);
 
         let allocation = self.cursor.allocate_layer(LayerAllocationRequest::new(
             read_bbox,

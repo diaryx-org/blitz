@@ -319,6 +319,16 @@ beside the standard `url(#id)`, which Stylo's Servo build cannot parse
 (`blitz-paint/src/filters.rs`). Its `feGaussianBlur`, `feColorMatrix` and
 `feOffset` are read as one chain, enough for blurred shapes that merge.
 
+And glass: `--blitz-glass: <refraction> <bezel> [<highlight> [<dispersion>]]`
+on an element makes its border box a pane its backdrop is seen through,
+after its `backdrop-filter` if it has one (`blitz-paint/src/filters.rs`).
+The pane is flat but for a bevel inside its edge, which bends what is under
+it toward the middle as a convex rim refracts, and catches a light.
+`vello-gpu` draws it, as one more filter pass over the backdrop
+(`patches/vello_gpu/PATCH.md`); classic `vello` draws neither backdrop nor
+glass. `anyrender_vello_gpu` also gains `VelloGpuImageRenderer`, the same
+drawing into an image with no window.
+
 And fonts for the text inside SVG images, which usvg sets from a font
 database of its own holding only the system's fonts: `add_svg_fonts` adds a
 host's, and a generic family the database lacks falls back to the first of

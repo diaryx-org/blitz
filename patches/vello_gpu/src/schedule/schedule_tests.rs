@@ -1020,6 +1020,7 @@ fn backdrop_case(nested: bool, clip: Option<Rect>) -> SceneCase {
             None,
             None,
             Some(offset_filter()),
+            None,
         );
         case.draw(Rect::new(8.0, 8.0, 16.0, 16.0), 0.5);
         case.scene.pop_layer();

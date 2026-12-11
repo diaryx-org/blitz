@@ -45,6 +45,9 @@ const HAS_COLOR_MATRIX_MASK: u32 = 1 << 20;
 ///
 /// Keep this in sync with `COLOR_MATRIX_TEXEL` in `filter.wesl`!
 const COLOR_MATRIX_TEXEL: u32 = 4;
+/// PATCH(diaryx): set in the header when a lens follows the filter's own record and its color
+/// matrix, if it has one.
+const HAS_LENS_MASK: u32 = 1 << 21;
 
 const _: () = assert!(
     COLOR_MATRIX_TEXEL as usize * BYTES_PER_TEXEL == FILTER_SIZE_BYTES,
@@ -56,11 +59,15 @@ const _: () = assert!(
 );
 const _: () = assert!(
     pack_header_with_gaussian_params(31, 3, 15, 3, 15, 3)
-        & (COMPOSITE_ORIGINAL_MASK | HAS_COLOR_MATRIX_MASK)
+        & (COMPOSITE_ORIGINAL_MASK | HAS_COLOR_MATRIX_MASK | HAS_LENS_MASK)
         == 0,
-    "Gaussian filter parameters overlap the has_color_matrix bit"
+    "Gaussian filter parameters overlap the has_color_matrix or has_lens bit"
 );
 
+const _: () = assert!(
+    size_of::<GpuLens>() == FILTER_SIZE_BYTES,
+    "a lens takes one filter record"
+);
 const _: () = assert!(
     size_of::<GpuFilterData>() == FILTER_SIZE_BYTES,
     "memory size of filters need to match"
@@ -114,6 +121,8 @@ pub(crate) mod pass_kind {
     pub(crate) const UPSCALE_Y: u32 = 12;
     /// PATCH(diaryx): apply the filter's color matrix.
     pub(crate) const COLOR_MATRIX: u32 = 13;
+    /// PATCH(diaryx): refract the source through the filter's lens.
+    pub(crate) const LENS: u32 = 14;
 }
 
 pub(crate) fn edge_mode_to_gpu(mode: EdgeMode) -> u32 {
@@ -390,6 +399,86 @@ impl GpuColorMatrix {
     }
 }
 
+/// PATCH(diaryx): a pane of glass a backdrop is seen through: a rounded rectangle whose rim
+/// bends what is under it toward its middle, as a convex bevel refracts, and catches a light.
+///
+/// Lengths are in the units of the layer it is pushed with
+/// ([`Scene::push_layer_with_backdrop`](crate::Scene::push_layer_with_backdrop)), whose
+/// transform scales them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Lens {
+    /// The pane.
+    pub rect: vello_common::kurbo::Rect,
+    /// The radius of its corners.
+    pub radius: f32,
+    /// How far in from the edge the bevel runs. Past it the glass is flat and bends nothing.
+    pub bezel: f32,
+    /// How far the backdrop is displaced at the very edge, where the bevel is steepest.
+    pub refraction: f32,
+    /// How bright the light on the rim is, from 0 (none) to 1.
+    pub highlight: f32,
+    /// How far red and blue part from green, as a share of the displacement: 0 for none.
+    pub dispersion: f32,
+}
+
+impl Lens {
+    /// The lens as it lies in the scene, under `transform`.
+    pub(crate) fn transformed(&self, transform: &vello_common::kurbo::Affine) -> Self {
+        #[expect(clippy::cast_possible_truncation, reason = "a scale factor")]
+        let scale = transform.determinant().abs().sqrt() as f32;
+        Self {
+            rect: transform.transform_rect_bbox(self.rect),
+            radius: self.radius * scale,
+            bezel: self.bezel * scale,
+            refraction: self.refraction * scale,
+            ..*self
+        }
+    }
+}
+
+/// PATCH(diaryx): a [`Lens`] as the filter pass reads it, in the record after a filter's own
+/// and its color matrix: the pane relative to the filtered region's origin.
+///
+/// Keep in sync with `apply_lens` in `filter.wesl`!
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, PartialEq, Zeroable, Pod)]
+pub(crate) struct GpuLens {
+    /// `x0`, `y0`, `x1`, `y1`.
+    pub rect: [f32; 4],
+    pub radius: f32,
+    pub bezel: f32,
+    pub refraction: f32,
+    pub highlight: f32,
+    pub dispersion: f32,
+    pub _padding: [u32; 7],
+}
+
+impl GpuLens {
+    /// `lens`, in scene coordinates, for a filtered region whose origin is at `origin` there.
+    #[expect(clippy::cast_possible_truncation, reason = "scene coordinates fit")]
+    pub(crate) fn new(lens: &Lens, origin: (u16, u16)) -> Self {
+        let (ox, oy) = (f64::from(origin.0), f64::from(origin.1));
+        Self {
+            rect: [
+                (lens.rect.x0 - ox) as f32,
+                (lens.rect.y0 - oy) as f32,
+                (lens.rect.x1 - ox) as f32,
+                (lens.rect.y1 - oy) as f32,
+            ],
+            radius: lens.radius,
+            bezel: lens.bezel,
+            refraction: lens.refraction,
+            highlight: lens.highlight,
+            dispersion: lens.dispersion,
+            _padding: [0; 7],
+        }
+    }
+
+    fn record(self) -> GpuFilterData {
+        bytemuck::cast(self)
+    }
+}
+
 /// PATCH(diaryx): the matrix that applies `first`, then `second`, both row-major 4x5. The
 /// clamp between them that `feColorMatrix` would apply is skipped.
 fn compose_color_matrices(first: &[f32; 20], second: &[f32; 20]) -> [f32; 20] {
@@ -449,6 +538,11 @@ impl GpuFilterData {
     /// PATCH(diaryx): whether a color matrix follows the filter's own record.
     pub(crate) fn has_color_matrix(&self) -> bool {
         self.data[0] & HAS_COLOR_MATRIX_MASK != 0
+    }
+
+    /// PATCH(diaryx): whether a lens follows the filter's own record and its color matrix.
+    pub(crate) fn has_lens(&self) -> bool {
+        self.data[0] & HAS_LENS_MASK != 0
     }
 
     pub(crate) fn needs_copy_pass(&self) -> bool {
@@ -573,6 +667,11 @@ impl FilterPassPlan {
                 _ => unreachable!("unsupported filter type was encoded"),
             }
 
+            // PATCH(diaryx): the lens bends what the filter's own passes made, and the color
+            // matrix then tints the glass, its light with it.
+            if filter.gpu_filter.has_lens() {
+                builder.emit(pass_kind::LENS);
+            }
             if filter.gpu_filter.has_color_matrix() {
                 builder.emit(pass_kind::COLOR_MATRIX);
             }
@@ -752,11 +851,24 @@ impl FilterContext {
     /// drop shadow), then any color matrices, folded into one and applied last. Either part may
     /// be missing. A primitive of any other kind, or a second one of those, is skipped.
     pub(crate) fn push(&mut self, filter_data: &FilterData) -> PreparedGpuFilter {
+        self.push_with_lens(Some(filter_data), None)
+    }
+
+    /// PATCH(diaryx): [`push`](Self::push), then a lens the result is seen through. With no
+    /// filter, the lens alone.
+    pub(crate) fn push_with_lens(
+        &mut self,
+        filter_data: Option<&FilterData>,
+        lens: Option<GpuLens>,
+    ) -> PreparedGpuFilter {
         let data_offset = self.total_texels();
 
         let mut lead = None;
         let mut matrix: Option<[f32; 20]> = None;
-        for primitive in &filter_data.filter.graph.primitives {
+        let primitives = filter_data
+            .map(|data| data.filter.graph.primitives.as_slice())
+            .unwrap_or_default();
+        for primitive in primitives {
             match primitive {
                 FilterPrimitive::ColorMatrix { matrix: next } => {
                     matrix = Some(match &matrix {
@@ -777,12 +889,12 @@ impl FilterContext {
             }
         }
 
-        let mut data = match lead {
-            Some(lead) => GpuFilterData::from(&PreparedFilter::new(
+        let mut data = match (lead, filter_data) {
+            (Some(lead), Some(filter_data)) => GpuFilterData::from(&PreparedFilter::new(
                 &Filter::from_primitive(lead),
                 &filter_data.transform,
             )),
-            None => {
+            _ => {
                 let mut data = GpuFilterData::zeroed();
                 data.data[0] = pack_header(filter_type::COLOR_MATRIX);
                 data
@@ -791,9 +903,15 @@ impl FilterContext {
         if matrix.is_some() {
             data.data[0] |= HAS_COLOR_MATRIX_MASK;
         }
+        if lens.is_some() {
+            data.data[0] |= HAS_LENS_MASK;
+        }
         self.filters.push(data);
         if let Some(matrix) = matrix {
             self.filters.extend(GpuColorMatrix::new(&matrix).records());
+        }
+        if let Some(lens) = lens {
+            self.filters.push(lens.record());
         }
 
         PreparedGpuFilter { data_offset, data }
@@ -1222,5 +1340,86 @@ mod tests {
                 )
             });
         assert!(matrix_at > last_blur_pass, "{kinds:?}");
+    }
+
+    fn lens() -> Lens {
+        Lens {
+            rect: vello_common::kurbo::Rect::new(10.0, 20.0, 110.0, 60.0),
+            radius: 20.0,
+            bezel: 12.0,
+            refraction: 16.0,
+            highlight: 0.5,
+            dispersion: 0.1,
+        }
+    }
+
+    #[test]
+    fn a_lens_is_stored_after_the_matrix_relative_to_the_region_it_filters() {
+        let mut context = FilterContext::default();
+        let prepared = context.push_with_lens(
+            Some(&filter_data([
+                blur_primitive(),
+                FilterPrimitive::ColorMatrix { matrix: GOO },
+            ])),
+            Some(GpuLens::new(&lens(), (4, 8))),
+        );
+
+        assert!(prepared.data.has_lens() && prepared.data.has_color_matrix());
+        // The blur's own record, the matrix's two, then the lens's.
+        assert_eq!(context.filters.len(), 4);
+        let stored: GpuLens = bytemuck::cast(context.filters[3]);
+        assert_eq!(stored.rect, [6.0, 12.0, 106.0, 52.0]);
+        assert_eq!((stored.radius, stored.bezel), (20.0, 12.0));
+    }
+
+    #[test]
+    fn a_lens_bends_what_the_blur_made_and_the_matrix_tints_it() {
+        let mut context = FilterContext::default();
+        let prepared = context.push_with_lens(
+            Some(&filter_data([
+                blur_primitive(),
+                FilterPrimitive::ColorMatrix { matrix: GOO },
+            ])),
+            Some(GpuLens::new(&lens(), (0, 0))),
+        );
+
+        let mut plan = FilterPassPlan::default();
+        plan.init([filter_op(prepared.data, 0)], SizeU16::new(64));
+        let kinds: Vec<u32> = step_layout(&plan)
+            .into_iter()
+            .map(|step| step[0].1)
+            .collect();
+        let at = |kind: u32| kinds.iter().rposition(|&k| k == kind);
+        assert!(at(pass_kind::BLUR_V) < at(pass_kind::LENS), "{kinds:?}");
+        assert!(at(pass_kind::LENS) < at(pass_kind::COLOR_MATRIX), "{kinds:?}");
+    }
+
+    #[test]
+    fn a_lens_alone_needs_no_filter() {
+        let mut context = FilterContext::default();
+        let prepared = context.push_with_lens(None, Some(GpuLens::new(&lens(), (0, 0))));
+
+        assert!(prepared.data.has_lens() && !prepared.data.has_color_matrix());
+        assert_eq!(context.filters.len(), 2);
+        let mut plan = FilterPassPlan::default();
+        plan.init([filter_op(prepared.data, 0)], SizeU16::new(64));
+        assert_eq!(
+            step_layout(&plan),
+            alloc::vec![
+                alloc::vec![(0, pass_kind::LENS)],
+                alloc::vec![(0, pass_kind::COPY)],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lens_is_scaled_with_its_layer() {
+        let scaled = lens().transformed(&vello_common::kurbo::Affine::scale(2.0));
+        assert_eq!(
+            scaled.rect,
+            vello_common::kurbo::Rect::new(20.0, 40.0, 220.0, 120.0)
+        );
+        assert_eq!((scaled.radius, scaled.bezel, scaled.refraction), (40.0, 24.0, 32.0));
+        assert_eq!((scaled.highlight, scaled.dispersion), (0.5, 0.1));
     }
 }

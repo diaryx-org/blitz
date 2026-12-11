@@ -101,7 +101,40 @@ Checked on 0.3, in unit's gallery: `brightness(0.6)` darkens, and two blurred ci
 under `contrast(20)` on white join into one shape with a neck as one moves
 away, animated, and part.
 
+## A lens
+
+`Scene::push_layer_with_backdrop` takes a `Lens` after the backdrop filter,
+or in place of one: a rounded rectangle of glass the backdrop is seen
+through, flat in the middle, with a convex bevel `bezel` wide inside its
+edge. Each pixel of the bevel shows the backdrop from further in, by up to
+`refraction` at the edge, as Snell's law bends a ray through a squircle
+profile of glass (index 1.5); red and blue part from green by `dispersion`,
+and the rim's outermost pixels are lit by `highlight`. This is the
+refraction of Apple's Liquid Glass, and what CSS builds from
+`feDisplacementMap` and `feSpecularLighting` over a map of the element's
+bevel; here the map is worked out in the shader from the pane's shape.
+
+The lens is stored as one more record after the filter's own and its color
+matrix (`GpuLens`: the pane relative to the filtered region, so the shader
+needs no scene coordinates), flagged in the header's bit 21, and
+`FilterPassPlan::init` runs a `LENS` pass (14) after the filter's other
+passes and before its color matrix, so the matrix tints the glass. The bevel
+bends toward the middle, so nothing outside the pane is read, and a lens
+alone reads only the clip's bounding box. A lens with no filter is a record
+of the matrix-only type with no matrix. The pass is in
+`patches/vello_gpu_shaders`. Four tests, among 147.
+
+Checked on 0.4 on Linux (Asahi), drawn into an image by
+`anyrender_vello_gpu`'s `VelloGpuImageRenderer`: pills and panels over
+text, stripes and gradients bend them at the rim, with and without a blur,
+at 2x.
+
+It does not meld: two panes near each other stay two. The bevel follows
+corners no tighter than itself, and takes one radius for all four.
+
 ## When it goes
 
 When vello_gpu draws backdrop filters and color matrices and
 anyrender_vello_gpu passes them on, and dioxus-native moves to those releases. Not reported upstream yet.
+The lens has no upstream counterpart: it stays, or moves to a displacement
+map when vello_gpu draws one.

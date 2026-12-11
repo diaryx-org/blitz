@@ -25,6 +25,13 @@ compiled to GLSL for WebGL, so both draw it: the crate's 15 tests pass with
 `--features glsl` on 0.4. The header comment names bit 20, where vello_gpu
 flags a matrix. Marked `PATCH(diaryx)`.
 
+`shaders/filter.wesl` also gains `PASS_LENS` (14): the source seen through
+the lens stored after the filter's record and its matrix (`apply_lens`; the
+header's bit 21 flags it, and bit 20 says whether a matrix comes first).
+`patches/vello_gpu/PATCH.md` says what a lens is. It samples between pixels,
+through the pass's own bilinear sampler, clamped to the source. The 15 tests
+pass with `--features glsl`, so WebGL has the pass too.
+
 ## When it goes
 
 With `patches/vello_gpu`'s color matrices.
