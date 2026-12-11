@@ -62,6 +62,12 @@ bitflags! {
         const IS_IN_DOCUMENT = 0b00000100;
         /// Whether the node is an inline box whose in-flow content is block-level only
         const IS_INLINE_WITH_ONLY_BLOCK_CHILDREN = 0b00001000;
+        /// Whether layout has placed the node's contents since its transform
+        /// and scrollable overflow were last resolved. Set by the layout pass
+        /// for every box whose algorithm actually runs (a container can lay a
+        /// box out again, at another size, without the box carrying damage of
+        /// its own) and cleared by `resolve_transforms`.
+        const LAID_OUT = 0b00010000;
     }
 }
 

@@ -4,7 +4,7 @@
 //! However, in Blitz, we do a style pass then a layout pass.
 //! This is slower, yes, but happens fast enough that it's not a huge issue.
 
-use crate::node::{ComputedStyleRef, ImageData, NodeData, SpecialElementData};
+use crate::node::{ComputedStyleRef, ImageData, NodeData, NodeFlags, SpecialElementData};
 use crate::{document::BaseDocument, dom_node_id, node::Node, taffy_node_id};
 use blitz_traits::node_id::NodeId as DomNodeId;
 use markup5ever::{LocalName, local_name};
@@ -218,6 +218,14 @@ impl LayoutPassState<'_> {
         inputs: taffy::tree::LayoutInput,
         block_ctx: Option<&mut BlockContext<'_>>,
     ) -> taffy::tree::LayoutOutput {
+        // The box's contents are about to be placed afresh: its scrollable
+        // overflow (and a transform that depends on its size) are stale even
+        // when it has no damage of its own. `resolve_transforms` reads this.
+        if inputs.run_mode == RunMode::PerformLayout {
+            self.nodes[dom_node_id(node_id)]
+                .flags
+                .insert(NodeFlags::LAID_OUT);
+        }
         #[cfg(feature = "writing-mode")]
         {
             self.compute_child_layout_in_own_wm(node_id, inputs, block_ctx)
