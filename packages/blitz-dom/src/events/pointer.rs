@@ -246,6 +246,14 @@ pub(crate) fn handle_pointermove(
                     }
                 }
                 PointerKind::Finger => {
+                    // What may pan is what the finger went down on, for the whole touch,
+                    // as in a browser: not what it has since wandered over. A finger that
+                    // leaves a box that scrolls itself (`touch-action: none`) does not
+                    // start scrolling the page from where it has got to.
+                    let target = doc
+                        .mousedown_node_id
+                        .filter(|id| doc.get_node(*id).is_some())
+                        .unwrap_or(target);
                     let (allow_x, allow_y) = touch_action_pan_axes(doc, target);
                     // Where only one axis may pan, which way the finger set off decides the
                     // whole touch: along that axis it pans, across it the drag is the page's
