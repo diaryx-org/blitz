@@ -178,3 +178,40 @@ fn manipulation_allows_panning_on_both_axes() {
         "touch-action:manipulation should allow vertical panning"
     );
 }
+
+/// A slider that is `pan-y` in a page that scrolls: a finger that sets off across it is
+/// dragging its thumb, and its drifting up or down on the way scrolls nothing; one that sets
+/// off down it scrolls the page.
+#[test]
+fn a_drag_that_sets_off_across_a_pan_y_element_never_pans() {
+    let page = r#"<html><body style="margin:0">
+        <div id="scroller" style="overflow:scroll; width:200px; height:200px;">
+            <div id="slider" style="width:200px; height:200px; touch-action:pan-y;"></div>
+            <div style="height:400px;"></div>
+        </div>
+    </body></html>"#;
+    let scrolled = |moves: &[(f32, f32)]| {
+        let mut doc = doc(page);
+        doc.handle_ui_event(UiEvent::PointerDown(finger_event(100.0, 100.0)));
+        for (dx, dy) in moves {
+            doc.handle_ui_event(UiEvent::PointerMove(finger_event(100.0 + dx, 100.0 + dy)));
+        }
+        doc.handle_ui_event(UiEvent::PointerUp(finger_event(100.0, 100.0)));
+        let scroller = doc.query_selector("#scroller").unwrap().expect("#scroller");
+        doc.get_node(scroller).unwrap().scroll_offset().y
+    };
+
+    // Across, drifting down as it goes, further down than across by the end.
+    let across = scrolled(&[(3.0, 1.0), (10.0, 3.0), (30.0, 20.0), (40.0, 60.0)]);
+    assert_eq!(
+        across, 0.0,
+        "a drag across a pan-y element scrolled the page"
+    );
+
+    // Down, and the page follows the finger up again.
+    let down = scrolled(&[(1.0, 3.0), (2.0, 10.0), (2.0, 40.0), (2.0, 10.0)]);
+    assert!(
+        down > 0.0,
+        "a drag down a pan-y element did not scroll the page"
+    );
+}

@@ -30,6 +30,9 @@
 //! a page that focuses what a press lands on (Blitz, for an `<input>`) asks
 //! then, before there is a tap to answer in, and the keyboard comes up as
 //! the finger leaves, unless it has moved off (a scroll) or been cancelled.
+//! For a finger that is its `touchend`, not its `pointerup`: iOS raises a
+//! keyboard for a focus given in a touch's or a click's handler, and gives
+//! none for one given in a pointer event's, though the focus moves.
 //! The
 //! keyboard closed by the person (its Done, a swipe) blurs the textarea,
 //! which disables the IME the same way. Where there is a real keyboard the
@@ -203,6 +206,8 @@ struct Inner {
     tapping: Rc<Cell<bool>>,
     /// Where a finger went down, while it is down and has not moved off.
     pressed: Rc<Cell<Option<(i32, i32)>>>,
+    /// Whether what is down is a finger whose touch events the page is sent.
+    finger: Rc<Cell<bool>>,
     /// An enable asked for while a finger was down, for when it lifts.
     wanted: Rc<RefCell<Option<winit_core::window::ImeEnableRequest>>>,
     _tap_listeners: Vec<Box<dyn Any>>,
@@ -233,6 +238,9 @@ impl ImeHandler {
             .is_some_and(|m| m.matches());
         let tapping = Rc::new(Cell::new(false));
         let pressed = Rc::new(Cell::new(None::<(i32, i32)>));
+        let finger = Rc::new(Cell::new(false));
+        // Whether this browser sends touch events at all.
+        let touches = js_sys::Reflect::has(&window, &"ontouchend".into()).unwrap_or(false);
         let wanted = Rc::new(RefCell::new(None::<winit_core::window::ImeEnableRequest>));
         // The handler itself, for the listener that enables what was wanted.
         let this: Rc<RefCell<Weak<Inner>>> = Rc::new(RefCell::new(Weak::new()));
@@ -245,9 +253,16 @@ impl ImeHandler {
             ("pointercancel", true),
             ("pointerup", true),
             ("pointerup", false),
+            ("touchend", true),
+            ("touchcancel", true),
         ] {
-            let (tapping, pressed, wanted, this) =
-                (Rc::clone(&tapping), Rc::clone(&pressed), Rc::clone(&wanted), Rc::clone(&this));
+            let (tapping, pressed, wanted, this, finger) = (
+                Rc::clone(&tapping),
+                Rc::clone(&pressed),
+                Rc::clone(&wanted),
+                Rc::clone(&this),
+                Rc::clone(&finger),
+            );
             tap_listeners.push(Box::new(Listener::new(
                 window.clone().into(),
                 name,
@@ -256,10 +271,26 @@ impl ImeHandler {
                     let at = event
                         .dyn_ref::<PointerEvent>()
                         .map(|pointer| (pointer.client_x(), pointer.client_y()));
+                    // Enable what was asked for while the finger was down.
+                    let enable = |wanted: &RefCell<Option<_>>| {
+                        let enable = wanted.borrow_mut().take();
+                        let inner = this.borrow().upgrade();
+                        if let (Some(enable), Some(inner)) = (enable, inner) {
+                            if pressed.get().is_some() && inner.capabilities.get().is_none() {
+                                Inner::enable(&inner, enable);
+                            }
+                        }
+                    };
                     match (name, capture) {
                         ("pointerdown", _) => {
                             tapping.set(false);
                             pressed.set(at);
+                            finger.set(
+                                touches
+                                    && event
+                                        .dyn_ref::<PointerEvent>()
+                                        .is_some_and(|pointer| pointer.pointer_type() == "touch"),
+                            );
                             wanted.borrow_mut().take();
                         },
                         ("pointermove", _) => {
@@ -270,23 +301,29 @@ impl ImeHandler {
                                 }
                             }
                         },
-                        ("pointercancel", _) => {
+                        ("pointercancel", _) | ("touchcancel", _) => {
                             pressed.set(None);
                             wanted.borrow_mut().take();
                         },
                         ("pointerup", true) => {
                             tapping.set(true);
-                            let enable = wanted.borrow_mut().take();
-                            let inner = this.borrow().upgrade();
-                            if let (Some(enable), Some(inner)) = (enable, inner) {
-                                if pressed.get().is_some() && inner.capabilities.get().is_none() {
-                                    Inner::enable(&inner, enable);
-                                }
+                            // A finger's is answered at its `touchend`.
+                            if !finger.get() {
+                                enable(&wanted);
                             }
                         },
-                        _ => {
+                        ("pointerup", false) => {
                             tapping.set(false);
+                            if !finger.get() {
+                                pressed.set(None);
+                            }
+                        },
+                        // `touchend`: the finger has lifted, in a handler iOS raises a
+                        // keyboard from.
+                        _ => {
+                            enable(&wanted);
                             pressed.set(None);
+                            finger.set(false);
                         },
                     }
                 }),
@@ -300,6 +337,7 @@ impl ImeHandler {
             touch,
             tapping,
             pressed,
+            finger,
             wanted,
             _tap_listeners: tap_listeners,
             area: RefCell::new(None),
@@ -339,13 +377,17 @@ impl ImeHandler {
                 if inner.capabilities.get().is_some() {
                     return Err(ImeRequestError::AlreadyEnabled);
                 }
-                if inner.touch && !inner.tapping.get() {
-                    // Asked for under a finger still down: when it lifts.
-                    if inner.pressed.get().is_some() {
+                if inner.touch {
+                    // Asked for under a finger that is down, or lifting: when its touch
+                    // ends. Under anything else that is down: when it lifts.
+                    let down = inner.pressed.get().is_some();
+                    if down && (inner.finger.get() || !inner.tapping.get()) {
                         *inner.wanted.borrow_mut() = Some(enable);
                         return Ok(());
                     }
-                    return Err(ImeRequestError::NotSupported);
+                    if !inner.tapping.get() {
+                        return Err(ImeRequestError::NotSupported);
+                    }
                 }
                 Inner::enable(inner, enable);
                 Ok(())
