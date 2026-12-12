@@ -339,6 +339,10 @@ And the lengths of a `filter` or `backdrop-filter` (a blur, a drop shadow,
 an SVG filter's) drawn in CSS pixels: they were device pixels, so a blur
 halved on a 2x screen.
 
+And a text input pressed while it already has the focus asks for its
+keyboard again (`blitz-dom`, `set_focus_to`): a keyboard a person put away
+leaves the focus where it was, and nothing asked for it back.
+
 And fonts for the text inside SVG images, which usvg sets from a font
 database of its own holding only the system's fonts: `add_svg_fonts` adds a
 host's, and a generic family the database lacks falls back to the first of

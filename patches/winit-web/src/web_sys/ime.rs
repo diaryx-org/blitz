@@ -25,7 +25,12 @@
 //! IME is enabled only by a request made while a tap is being handled — an
 //! editor's, for a tap on its text, or a field's, as it takes focus — and a
 //! request made outside one (an editor that asks as it mounts) is refused,
-//! leaving the IME disabled so the next tap on the text asks again. The
+//! leaving the IME disabled so the next tap on the text asks again. A
+//! request made while the finger is still down is kept for when it lifts:
+//! a page that focuses what a press lands on (Blitz, for an `<input>`) asks
+//! then, before there is a tap to answer in, and the keyboard comes up as
+//! the finger leaves, unless it has moved off (a scroll) or been cancelled.
+//! The
 //! keyboard closed by the person (its Done, a swipe) blurs the textarea,
 //! which disables the IME the same way. Where there is a real keyboard the
 //! IME is enabled whenever it is asked for, and a click on the canvas gives
@@ -196,6 +201,10 @@ struct Inner {
     /// Whether a tap is being handled: from the capture of a `pointerup` at
     /// the window to its bubbling there, round the canvas's own listeners.
     tapping: Rc<Cell<bool>>,
+    /// Where a finger went down, while it is down and has not moved off.
+    pressed: Rc<Cell<Option<(i32, i32)>>>,
+    /// An enable asked for while a finger was down, for when it lifts.
+    wanted: Rc<RefCell<Option<winit_core::window::ImeEnableRequest>>>,
     _tap_listeners: Vec<Box<dyn Any>>,
     area: RefCell<Option<HtmlTextAreaElement>>,
     listeners: RefCell<Vec<Box<dyn Any>>>,
@@ -223,25 +232,75 @@ impl ImeHandler {
             .flatten()
             .is_some_and(|m| m.matches());
         let tapping = Rc::new(Cell::new(false));
+        let pressed = Rc::new(Cell::new(None::<(i32, i32)>));
+        let wanted = Rc::new(RefCell::new(None::<winit_core::window::ImeEnableRequest>));
+        // The handler itself, for the listener that enables what was wanted.
+        let this: Rc<RefCell<Weak<Inner>>> = Rc::new(RefCell::new(Weak::new()));
         let mut tap_listeners: Vec<Box<dyn Any>> = Vec::new();
-        for (name, capture, value) in
-            [("pointerup", true, true), ("pointerup", false, false), ("pointerdown", true, false)]
-        {
-            let tapping = Rc::clone(&tapping);
+        /// How far a finger may move, in CSS pixels, and still have tapped.
+        const SLOP: i32 = 10;
+        for (name, capture) in [
+            ("pointerdown", true),
+            ("pointermove", true),
+            ("pointercancel", true),
+            ("pointerup", true),
+            ("pointerup", false),
+        ] {
+            let (tapping, pressed, wanted, this) =
+                (Rc::clone(&tapping), Rc::clone(&pressed), Rc::clone(&wanted), Rc::clone(&this));
             tap_listeners.push(Box::new(Listener::new(
                 window.clone().into(),
                 name,
                 capture,
-                Closure::<dyn FnMut(web_sys::Event)>::new(move |_| tapping.set(value)),
+                Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
+                    let at = event
+                        .dyn_ref::<PointerEvent>()
+                        .map(|pointer| (pointer.client_x(), pointer.client_y()));
+                    match (name, capture) {
+                        ("pointerdown", _) => {
+                            tapping.set(false);
+                            pressed.set(at);
+                            wanted.borrow_mut().take();
+                        },
+                        ("pointermove", _) => {
+                            if let (Some((x0, y0)), Some((x, y))) = (pressed.get(), at) {
+                                if (x - x0).abs() > SLOP || (y - y0).abs() > SLOP {
+                                    pressed.set(None);
+                                    wanted.borrow_mut().take();
+                                }
+                            }
+                        },
+                        ("pointercancel", _) => {
+                            pressed.set(None);
+                            wanted.borrow_mut().take();
+                        },
+                        ("pointerup", true) => {
+                            tapping.set(true);
+                            let enable = wanted.borrow_mut().take();
+                            let inner = this.borrow().upgrade();
+                            if let (Some(enable), Some(inner)) = (enable, inner) {
+                                if pressed.get().is_some() && inner.capabilities.get().is_none() {
+                                    Inner::enable(&inner, enable);
+                                }
+                            }
+                        },
+                        _ => {
+                            tapping.set(false);
+                            pressed.set(None);
+                        },
+                    }
+                }),
             )));
         }
-        ImeHandler(Rc::new(Inner {
+        let inner = Rc::new(Inner {
             window,
             document,
             canvas,
             has_focus,
             touch,
             tapping,
+            pressed,
+            wanted,
             _tap_listeners: tap_listeners,
             area: RefCell::new(None),
             listeners: RefCell::new(Vec::new()),
@@ -252,7 +311,9 @@ impl ImeHandler {
             sink: RefCell::new(None),
             press: RefCell::new(None),
             release: RefCell::new(None),
-        }))
+        });
+        *this.borrow_mut() = Rc::downgrade(&inner);
+        ImeHandler(inner)
     }
 
     pub fn set_sink(&self, sink: Sink) {
@@ -279,18 +340,14 @@ impl ImeHandler {
                     return Err(ImeRequestError::AlreadyEnabled);
                 }
                 if inner.touch && !inner.tapping.get() {
+                    // Asked for under a finger still down: when it lifts.
+                    if inner.pressed.get().is_some() {
+                        *inner.wanted.borrow_mut() = Some(enable);
+                        return Ok(());
+                    }
                     return Err(ImeRequestError::NotSupported);
                 }
-                let (capabilities, data) = enable.into_raw();
-                let area = Inner::area(inner);
-                inner.capabilities.set(Some(capabilities));
-                inner.composing.set(false);
-                *inner.pending.borrow_mut() = None;
-                area.set_value("");
-                *inner.known.borrow_mut() = Text::default();
-                inner.apply(data);
-                inner.emit(vec![WindowEvent::Ime(Ime::Enabled)]);
-                inner.focus_area();
+                Inner::enable(inner, enable);
                 Ok(())
             },
             ImeRequest::Update(data) => {
@@ -301,6 +358,7 @@ impl ImeHandler {
                 Ok(())
             },
             ImeRequest::Disable => {
+                inner.wanted.borrow_mut().take();
                 if inner.capabilities.take().is_some() {
                     inner.composing.set(false);
                     *inner.pending.borrow_mut() = None;
@@ -317,6 +375,20 @@ impl ImeHandler {
 }
 
 impl Inner {
+    /// Enable the IME: make the textarea, and give it the focus.
+    fn enable(inner: &Rc<Inner>, enable: winit_core::window::ImeEnableRequest) {
+        let (capabilities, data) = enable.into_raw();
+        let area = Inner::area(inner);
+        inner.capabilities.set(Some(capabilities));
+        inner.composing.set(false);
+        *inner.pending.borrow_mut() = None;
+        area.set_value("");
+        *inner.known.borrow_mut() = Text::default();
+        inner.apply(data);
+        inner.emit(vec![WindowEvent::Ime(Ime::Enabled)]);
+        inner.focus_area();
+    }
+
     fn emit(&self, events: Vec<WindowEvent>) {
         let sink = self.sink.borrow().clone();
         if let Some(sink) = sink {

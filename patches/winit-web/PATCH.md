@@ -43,6 +43,12 @@ invisible. Its module documentation has the detail.
   by the person blurs the textarea, which disables the IME, so the next tap
   on text asks again. A press on the canvas does not take focus from the
   textarea, which would drop the keyboard on every tap.
+- Under a finger, an `Enable` asked for while the finger is still down is
+  kept and honoured as it lifts, inside the tap: Blitz focuses an `<input>`
+  on the press, before there is a tap to answer in, and its request was
+  refused, so a field in a page drawn by Blitz raised no keyboard. A finger
+  that moves off more than 10 pixels (a scroll that began on the field) or
+  is cancelled drops the request, and so does a `Disable`.
 - With a real keyboard, `Enable` is always honoured, and a click on the
   canvas gives the textarea its focus back while the IME is enabled.
 - Focus moving between the canvas and the textarea is not a window losing
