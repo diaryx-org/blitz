@@ -33,7 +33,7 @@ data-uri = ["blitz-shell/data-uri"]
 
 # Renderer features
 vello = ["dep:anyrender_vello", "dep:wgpu_context"]
-vello-gpu = ["dep:anyrender_vello_gpu", "dep:wgpu_context"]
+vello-gpu = ["dep:anyrender_vello_gpu", "dep:wgpu_context", "blitz-paint/svg-raster-cache"]
 skia = ["dep:anyrender_skia"]
 skia-pixels = ["skia-raster-base", "anyrender_skia/pixels_window_renderer"]
 skia-softbuffer = ["skia-raster-base", "anyrender_skia/softbuffer_window_renderer"]

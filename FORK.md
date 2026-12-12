@@ -381,6 +381,21 @@ from 0.3.0-beta.6) passes it on both axes, as this path scrolled before;
 an event that bypasses the smoother carries winit's phase and source and is
 locked as upstream locks it.
 
+And an SVG image's pixels kept from frame to frame, for a renderer that
+rasterizes paths on the CPU (`blitz-paint`, `src/svg_cache.rs`, behind the
+feature `svg-raster-cache`, which dioxus-native's `vello-gpu` turns on).
+flower's pages are SVG pictures whose glyphs are outlines, some 1900 paths
+in view, and `vello-gpu` rasterized every one again each frame: 14 ms of CPU
+a frame in flower's editor where classic vello took 2 to 3.5. A picture is
+now rasterized once, with vello_cpu, when it is first drawn, and drawn as an
+image after: 3 to 3.5 ms a frame there (2026-12-12). One whose size changes
+by a pixel or two, as a box snapped to whole pixels does while a page
+scrolls, is drawn from its pixels stretched until the size holds; one that
+is zooming is drawn from its paths until it does. A picture is placed on a
+whole device pixel, at most half a pixel from where its paths would be.
+`BLITZ_SVG_RASTER_CACHE=0` in the environment turns it off. Only an SVG
+`<img>`: an inline `<svg>` and an SVG background are drawn as before.
+
 And a package upstream does not have, `blitz-tui` (on the `tui` branch until
 it merges into `leaf`): Blitz's laid-out page painted into a terminal's
 character cells, a sibling of `blitz-paint` and `blitz-shell` that keeps the

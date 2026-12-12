@@ -1608,6 +1608,21 @@ impl ElementCx<'_, '_> {
             None,
             None,
             |scene| {
+                // The picture's pixels from an earlier frame, where they are kept.
+                #[cfg(feature = "svg-raster-cache")]
+                if let Some(drawn) = crate::svg_cache::image(&svg.tree, transform) {
+                    let brush = peniko::ImageBrush {
+                        image: drawn.image,
+                        sampler: ImageSampler {
+                            x_extend: peniko::Extend::Pad,
+                            y_extend: peniko::Extend::Pad,
+                            quality: drawn.quality,
+                            alpha: 1.0,
+                        },
+                    };
+                    scene.draw_image(brush.as_ref(), drawn.transform);
+                    return;
+                }
                 self.draw_svg_image(scene, &svg.tree, transform);
             },
         );
