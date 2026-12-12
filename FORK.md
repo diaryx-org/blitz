@@ -348,7 +348,9 @@ only the other axis pan (a slider that is `pan-y`) keeps its drag for the
 whole touch, as in a browser: a drift along the other axis later pans
 nothing. Before, any move past two pixels began a pan, and the first drift
 scrolled the page out from under the thumb (`blitz-dom`,
-`events/pointer.rs`).
+`events/pointer.rs`). And what a touch may pan is what the finger went down on,
+not what it has since wandered over: one that leaves a box that scrolls
+itself (`touch-action: none`) does not start scrolling the page.
 
 And fonts for the text inside SVG images, which usvg sets from a font
 database of its own holding only the system's fonts: `add_svg_fonts` adds a

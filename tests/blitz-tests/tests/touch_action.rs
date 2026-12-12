@@ -215,3 +215,23 @@ fn a_drag_that_sets_off_across_a_pan_y_element_never_pans() {
         "a drag down a pan-y element did not scroll the page"
     );
 }
+
+/// What a touch may pan is decided where it began: a finger that goes down on a
+/// `touch-action: none` box and wanders out of it over the page scrolls nothing.
+#[test]
+fn a_touch_that_began_where_nothing_pans_never_pans() {
+    let mut doc = doc(r#"<html><body style="margin:0">
+        <div id="scroller" style="overflow:scroll; width:200px; height:200px;">
+            <div style="width:200px; height:60px; touch-action:none;"></div>
+            <div style="height:600px;"></div>
+        </div>
+    </body></html>"#);
+    doc.handle_ui_event(UiEvent::PointerDown(finger_event(100.0, 30.0)));
+    // Down out of the box, over the page below it, and back up.
+    for y in [40.0, 70.0, 120.0, 180.0, 120.0, 70.0] {
+        doc.handle_ui_event(UiEvent::PointerMove(finger_event(100.0, y)));
+    }
+    doc.handle_ui_event(UiEvent::PointerUp(finger_event(100.0, 70.0)));
+    let scroller = doc.query_selector("#scroller").unwrap().expect("#scroller");
+    assert_eq!(doc.get_node(scroller).unwrap().scroll_offset().y, 0.0);
+}
