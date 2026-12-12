@@ -401,7 +401,7 @@ impl PaintScene for VelloGpuScenePainter<'_> {
         // A lens the backdrop is seen through, which it may ask for with no filter besides.
         let lens = backdrop_filter
             .as_deref()
-            .and_then(|filter| crate::common::backdrop_lens(filter, clip));
+            .and_then(crate::common::backdrop_lens);
         let backdrop_filter = backdrop_filter
             .as_deref()
             .and_then(crate::common::convert_filter);

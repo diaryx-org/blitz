@@ -321,13 +321,22 @@ beside the standard `url(#id)`, which Stylo's Servo build cannot parse
 
 And glass: `--blitz-glass: <refraction> <bezel> [<highlight> [<dispersion>]]`
 on an element makes its border box a pane its backdrop is seen through,
-after its `backdrop-filter` if it has one (`blitz-paint/src/filters.rs`).
+after its `backdrop-filter` if it has one (`blitz-paint/src/glass.rs`).
 The pane is flat but for a bevel inside its edge, which bends what is under
 it toward the middle as a convex rim refracts, and catches a light.
-`vello-gpu` draws it, as one more filter pass over the backdrop
-(`patches/vello_gpu/PATCH.md`); classic `vello` draws neither backdrop nor
-glass. `anyrender_vello_gpu` also gains `VelloGpuImageRenderer`, the same
-drawing into an image with no window.
+`--blitz-glass-group: <length>` on an element makes one body of glass of
+its children: panes that come within that length of each other join, a
+neck growing between them as between two drops, wherever they are laid out
+or transformed to. The glass, its tint and the shadow under the body are
+the first child's, and the children draw no box of their own, so the same
+stylesheet gives separate panes in a browser. `vello-gpu` draws it, as one
+more filter pass over the backdrop (`patches/vello_gpu/PATCH.md`); classic
+`vello` draws neither backdrop nor glass. `anyrender_vello_gpu` also gains
+`VelloGpuImageRenderer`, the same drawing into an image with no window.
+
+And the lengths of a `filter` or `backdrop-filter` (a blur, a drop shadow,
+an SVG filter's) drawn in CSS pixels: they were device pixels, so a blur
+halved on a 2x screen.
 
 And fonts for the text inside SVG images, which usvg sets from a font
 database of its own holding only the system's fonts: `add_svg_fonts` adds a

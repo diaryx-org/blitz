@@ -14,7 +14,8 @@ use super::kurbo_css::CssBox;
 use crate::blend::convert_blend_mode;
 use crate::color::{Color, ToColorColor};
 use crate::debug_overlay::render_debug_overlay;
-use crate::filters::{convert_filters, glass_effects};
+use crate::filters::{convert_filters, filter_effects};
+use crate::glass::{self, Glass, Meld, Pane};
 use crate::kurbo_css::NonUniformRoundedRectRadii;
 use crate::layers::LayerManager;
 use crate::sizing::compute_object_fit;
@@ -293,6 +294,113 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 );
             }
         }
+    }
+
+    /// A glass group's panes and glass (glass.rs), as the steps of its backdrop's filter and
+    /// the box, in the group's own coordinates, that its backdrop is drawn in. `None` if no
+    /// child of `node` is a pane of glass.
+    fn glass_group(
+        &self,
+        node: &Node,
+        styles: &ComputedValues,
+        smooth: f64,
+    ) -> Option<(Vec<anyrender::filters::FilterEffect>, Rect)> {
+        let mut panes = Vec::new();
+        let mut first = None;
+        for child in node.children.iter().filter_map(|id| self.dom.get_node(*id)) {
+            if !child.is_element() || matches!(child.taffy_display(), taffy::Display::None) {
+                continue;
+            }
+            let Some(child_styles) = child.primary_styles() else {
+                continue;
+            };
+            if child_styles.get_inherited_box().visibility != StyloVisibility::Visible {
+                continue;
+            }
+            // Where the child is drawn, within the group: where it is laid out, then its
+            // own transform, so that a pane moved by one joins what it nears.
+            let layout = *child.final_layout();
+            let placed = self.node_transform(child, Affine::IDENTITY);
+            let frame = create_css_rect(&child_styles, &layout, self.scale);
+            panes.push(Pane {
+                rect: placed.transform_rect_bbox(frame.border_box),
+                radius: smallest_radius(&frame.border_radii) * placed.determinant().abs().sqrt(),
+            });
+            first.get_or_insert(child);
+            if panes.len() == glass::MAX_PANES {
+                break;
+            }
+        }
+
+        // The glass is the first pane's.
+        let first_styles = first?.primary_styles()?;
+        let glass = Glass::parse(
+            &glass::custom_property(&first_styles, "blitz-glass")?,
+            self.scale,
+        )?;
+        let mut steps = filter_effects(
+            &first_styles.get_effects().backdrop_filter.0,
+            &first_styles,
+            Some(styles),
+            "blitz-backdrop-filter",
+            self.dom,
+            self.scale,
+        );
+        let current_color = first_styles.clone_color();
+        let premultiplied = |color: Color| {
+            let [r, g, b, a] = color.components;
+            [r * a, g * a, b * a, a]
+        };
+        let tint = first_styles
+            .get_background()
+            .background_color
+            .resolve_to_absolute(&current_color)
+            .as_srgb_color();
+        // The widest outset shadow, as the one under the whole body.
+        let shadow = first_styles
+            .get_effects()
+            .box_shadow
+            .0
+            .iter()
+            .filter(|shadow| !shadow.inset)
+            .max_by(|a, b| a.base.blur.px().total_cmp(&b.base.blur.px()));
+        let (shadow_offset, shadow_blur, shadow_color) = match shadow {
+            Some(shadow) => (
+                Vec2::new(
+                    shadow.base.horizontal.px() as f64,
+                    shadow.base.vertical.px() as f64,
+                ) * self.scale,
+                shadow.base.blur.px() as f64 * self.scale,
+                premultiplied(
+                    shadow
+                        .base
+                        .color
+                        .resolve_to_absolute(&current_color)
+                        .as_srgb_color(),
+                ),
+            ),
+            None => (Vec2::ZERO, 0.0, [0.0; 4]),
+        };
+        // Two panes join when they are nearer than the property's length: the smooth union
+        // the renderer draws closes a gap of half its smoothing.
+        let smooth = 2.0 * smooth * self.scale;
+        steps.push(glass.effect(
+            &panes,
+            Some(&Meld {
+                smooth,
+                tint: premultiplied(tint),
+                shadow_offset,
+                shadow_blur,
+                shadow: shadow_color,
+            }),
+        ));
+
+        let reach = shadow_blur + shadow_offset.x.abs().max(shadow_offset.y.abs()) + smooth + 2.0;
+        let body = panes
+            .iter()
+            .map(|pane| pane.rect)
+            .reduce(|a, b| a.union(b))?;
+        Some((steps, body.inflate(reach, reach)))
     }
 
     fn node_transform(&self, node: &Node, parent: Affine) -> Affine {
@@ -634,7 +742,34 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             None,
         );
 
-        let paints_own_box = !node.is_inline_with_only_block_children();
+        // Glass that melds (`--blitz-glass-group`, glass.rs): an element that holds the
+        // property as its own makes one body of glass of its children, and each child, a pane
+        // of it, draws no box of its own. The property is inherited, so the element it is
+        // set on is the one whose parent does not hold the same.
+        let parent_node = node.parent.and_then(|parent| self.dom.get_node(parent));
+        let parent_styles = parent_node.and_then(|parent| parent.primary_styles());
+        let group_of = |styles: &ComputedValues| {
+            glass::custom_property(styles, "blitz-glass-group")
+                .filter(|value| glass::length(value).is_some())
+        };
+        let (glass_group, is_glass_pane) = match group_of(&styles) {
+            None => (None, false),
+            Some(value) => {
+                let parents = parent_styles.as_deref().and_then(|styles| group_of(styles));
+                if parents.as_ref() != Some(&value) {
+                    (glass::length(&value), false)
+                } else {
+                    let grandparents = parent_node
+                        .and_then(|parent| parent.parent)
+                        .and_then(|grandparent| self.dom.get_node(grandparent))
+                        .and_then(|grandparent| grandparent.primary_styles())
+                        .and_then(|styles| group_of(&styles));
+                    (None, grandparents != parents)
+                }
+            }
+        };
+
+        let paints_own_box = !node.is_inline_with_only_block_children() && !is_glass_pane;
 
         cx.draw_outline(scene);
         if paints_own_box {
@@ -660,44 +795,64 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 let unscrolled_transform = cx.transform;
 
                 let border_box = cx.frame.border_box_path().bounding_box();
-                let parent_styles = node
-                    .parent
-                    .and_then(|parent| self.dom.get_node(parent))
-                    .and_then(|parent| parent.primary_styles());
+                let parent_styles = parent_styles.as_deref().map(|styles| &**styles);
                 let filter = convert_filters(
                     &effects.filter.0,
                     &styles,
-                    parent_styles.as_deref().map(|styles| &**styles),
+                    parent_styles,
                     "blitz-filter",
                     self.dom,
                     border_box,
+                    self.scale,
                 )
                 .map(Arc::new);
-                let backdrop_filter = convert_filters(
-                    &effects.backdrop_filter.0,
-                    &styles,
-                    parent_styles.as_deref().map(|styles| &**styles),
-                    "blitz-backdrop-filter",
-                    self.dom,
-                    border_box,
-                );
-                // Glass the backdrop is seen through (`--blitz-glass`), after its filter.
-                let glass =
-                    glass_effects(&styles, parent_styles.as_deref().map(|styles| &**styles));
-                let is_glass = !glass.is_empty();
-                let backdrop_filter = if is_glass {
-                    let mut steps: Vec<_> = backdrop_filter
-                        .iter()
-                        .flat_map(|filter| filter.nodes())
-                        .map(|node| node.effect.clone())
-                        .collect();
-                    steps.extend(glass);
-                    Some(anyrender::filters::Filter::linear_list(steps, border_box))
+                // The steps of the backdrop's filter. A pane of a group has none of its own:
+                // the group draws its backdrop.
+                let mut backdrop_steps = if is_glass_pane {
+                    Vec::new()
                 } else {
-                    backdrop_filter
+                    filter_effects(
+                        &effects.backdrop_filter.0,
+                        &styles,
+                        parent_styles,
+                        "blitz-backdrop-filter",
+                        self.dom,
+                        self.scale,
+                    )
+                };
+                // Glass the backdrop is seen through, after its filter: a group's children as
+                // one body, or the element's own border box (`--blitz-glass`, set here and
+                // not inherited). A group's backdrop reaches as far as its panes and their
+                // shadow do, wherever its own box is.
+                let mut glass_clip = None;
+                if let Some((steps, clip)) =
+                    glass_group.and_then(|smooth| self.glass_group(node, &styles, smooth))
+                {
+                    backdrop_steps = steps;
+                    glass_clip = Some(clip);
+                } else if !is_glass_pane
+                    && let Some(own) =
+                        glass::custom_property(&styles, "blitz-glass").filter(|own| {
+                            parent_styles
+                                .and_then(|parent| glass::custom_property(parent, "blitz-glass"))
+                                != Some(own.clone())
+                        })
+                    && let Some(glass) = Glass::parse(&own, self.scale)
+                {
+                    backdrop_steps.push(glass.effect(
+                        &[Pane {
+                            rect: cx.frame.border_box,
+                            radius: smallest_radius(&cx.frame.border_radii),
+                        }],
+                        None,
+                    ));
                 }
-                .map(Arc::new);
-
+                let backdrop_filter = (!backdrop_steps.is_empty()).then(|| {
+                    Arc::new(anyrender::filters::Filter::linear_list(
+                        backdrop_steps,
+                        glass_clip.unwrap_or(border_box),
+                    ))
+                });
                 // Adjust effect layer clip by filter expansion area
                 //
                 // Returns a rectangle centered at the origin representing how much the filter
@@ -720,55 +875,26 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 // A backdrop shows through the border box itself, round corners and all. A
                 // layer with a filter must reach as far as the filter spreads, so it keeps the
                 // expanded rectangle, and a backdrop with it shows square corners.
-                let backdrop_only = backdrop_filter.is_some() && filter.is_none();
-                let effect_layer_clip: BezPath = if backdrop_only {
+                let effect_layer_clip: BezPath = if let Some(clip) = glass_clip {
+                    clip.to_path(0.1)
+                } else if backdrop_filter.is_some() && filter.is_none() {
                     cx.frame.border_box_path()
                 } else {
                     effect_layer_clip.to_path(0.1)
                 };
-                // Glass is a rounded rectangle to its renderer, which reads the pane's shape
-                // from the clip: the border box with circles for corners, each of its radius's
-                // smaller axis.
-                let glass_pane = (is_glass && backdrop_only).then(|| {
-                    let radii = cx.frame.border_radii;
-                    let circle = |corner: Vec2| corner.x.min(corner.y);
-                    kurbo::RoundedRect::from_rect(
-                        cx.frame.border_box,
-                        kurbo::RoundedRectRadii::new(
-                            circle(radii.top_left),
-                            circle(radii.top_right),
-                            circle(radii.bottom_right),
-                            circle(radii.bottom_left),
-                        ),
-                    )
-                });
 
                 // Opacity/Filter layer if box has opacity or a filter.
                 // Clipped to border-box as it needs to include the background and borders.
-                let effect_layer_wanted =
-                    has_opacity || filter.is_some() || backdrop_filter.is_some();
-                let effect_layer_pushed = match &glass_pane {
-                    Some(pane) => self.layer_manager.maybe_push_layer(
-                        scene,
-                        effect_layer_wanted,
-                        BlendMode::default(),
-                        opacity,
-                        cx.transform,
-                        pane,
-                        filter,
-                        backdrop_filter,
-                    ),
-                    None => self.layer_manager.maybe_push_layer(
-                        scene,
-                        effect_layer_wanted,
-                        BlendMode::default(),
-                        opacity,
-                        cx.transform,
-                        &effect_layer_clip,
-                        filter,
-                        backdrop_filter,
-                    ),
-                };
+                let effect_layer_pushed = self.layer_manager.maybe_push_layer(
+                    scene,
+                    has_opacity || filter.is_some() || backdrop_filter.is_some(),
+                    BlendMode::default(),
+                    opacity,
+                    cx.transform,
+                    &effect_layer_clip,
+                    filter,
+                    backdrop_filter,
+                );
                 {
                     if paints_own_box {
                         cx.draw_background(scene);
@@ -1634,6 +1760,19 @@ impl<'dom, 'a> std::ops::Deref for ElementCx<'dom, 'a> {
     fn deref(&self) -> &Self::Target {
         self.context
     }
+}
+
+/// The smallest radius of any corner: what a pane of glass takes for all four.
+fn smallest_radius(radii: &NonUniformRoundedRectRadii) -> f64 {
+    [
+        radii.top_left,
+        radii.top_right,
+        radii.bottom_right,
+        radii.bottom_left,
+    ]
+    .into_iter()
+    .map(|corner| corner.x.min(corner.y))
+    .fold(f64::INFINITY, f64::min)
 }
 
 fn insets_from_taffy_rect(input: taffy::Rect<f64>) -> Insets {

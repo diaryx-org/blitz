@@ -65,10 +65,6 @@ const _: () = assert!(
 );
 
 const _: () = assert!(
-    size_of::<GpuLens>() == FILTER_SIZE_BYTES,
-    "a lens takes one filter record"
-);
-const _: () = assert!(
     size_of::<GpuFilterData>() == FILTER_SIZE_BYTES,
     "memory size of filters need to match"
 );
@@ -399,18 +395,17 @@ impl GpuColorMatrix {
     }
 }
 
-/// PATCH(diaryx): a pane of glass a backdrop is seen through: a rounded rectangle whose rim
-/// bends what is under it toward its middle, as a convex bevel refracts, and catches a light.
+/// PATCH(diaryx): glass a backdrop is seen through: one or more panes, rounded rectangles
+/// whose rim bends what is under them toward their middle, as a convex bevel refracts, and
+/// catches a light.
 ///
 /// Lengths are in the units of the layer it is pushed with
 /// ([`Scene::push_layer_with_backdrop`](crate::Scene::push_layer_with_backdrop)), whose
 /// transform scales them.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Lens {
-    /// The pane.
-    pub rect: vello_common::kurbo::Rect,
-    /// The radius of its corners.
-    pub radius: f32,
+    /// The panes: at least one, and no more than [`Lens::MAX_PANES`] are drawn.
+    pub panes: Vec<Pane>,
     /// How far in from the edge the bevel runs. Past it the glass is flat and bends nothing.
     pub bezel: f32,
     /// How far the backdrop is displaced at the very edge, where the bevel is steepest.
@@ -419,63 +414,153 @@ pub struct Lens {
     pub highlight: f32,
     /// How far red and blue part from green, as a share of the displacement: 0 for none.
     pub dispersion: f32,
+    /// The panes joined into one body. Without it there is one pane, the layer's clip is
+    /// its outline, and the lens only bends what the clip shows.
+    pub meld: Option<Meld>,
+}
+
+/// PATCH(diaryx): one pane of a [`Lens`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pane {
+    /// The pane.
+    pub rect: vello_common::kurbo::Rect,
+    /// The radius of its corners.
+    pub radius: f32,
+}
+
+/// PATCH(diaryx): what makes one body of a [`Lens`]'s panes.
+///
+/// The body is the panes' union, smoothed: where two come within `smooth` of each other a
+/// neck grows between them, as between two drops, and the bevel and its light run round the
+/// whole. The lens then draws the body itself rather than leaving its outline to the layer's
+/// clip, which need only contain it: the backdrop outside the body is left as it was, but
+/// for the shadow the body casts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Meld {
+    /// How near two panes join.
+    pub smooth: f32,
+    /// The glass's own color over what shows through it, premultiplied.
+    pub tint: [f32; 4],
+    /// Where the body's shadow falls from it.
+    pub shadow_offset: (f32, f32),
+    /// How far the shadow fades out.
+    pub shadow_blur: f32,
+    /// The shadow's color, premultiplied; transparent for none.
+    pub shadow: [f32; 4],
 }
 
 impl Lens {
+    /// How many panes one lens draws.
+    pub const MAX_PANES: usize = 16;
+
     /// The lens as it lies in the scene, under `transform`.
     pub(crate) fn transformed(&self, transform: &vello_common::kurbo::Affine) -> Self {
         #[expect(clippy::cast_possible_truncation, reason = "a scale factor")]
         let scale = transform.determinant().abs().sqrt() as f32;
+        let offset = |(x, y): (f32, f32)| {
+            let moved = *transform * vello_common::kurbo::Point::new(f64::from(x), f64::from(y))
+                - *transform * vello_common::kurbo::Point::ORIGIN;
+            #[expect(clippy::cast_possible_truncation, reason = "an offset in pixels")]
+            (moved.x as f32, moved.y as f32)
+        };
         Self {
-            rect: transform.transform_rect_bbox(self.rect),
-            radius: self.radius * scale,
+            panes: self
+                .panes
+                .iter()
+                .map(|pane| Pane {
+                    rect: transform.transform_rect_bbox(pane.rect),
+                    radius: pane.radius * scale,
+                })
+                .collect(),
             bezel: self.bezel * scale,
             refraction: self.refraction * scale,
-            ..*self
+            highlight: self.highlight,
+            dispersion: self.dispersion,
+            meld: self.meld.map(|meld| Meld {
+                smooth: meld.smooth * scale,
+                shadow_offset: offset(meld.shadow_offset),
+                shadow_blur: meld.shadow_blur * scale,
+                ..meld
+            }),
         }
     }
 }
 
-/// PATCH(diaryx): a [`Lens`] as the filter pass reads it, in the record after a filter's own
-/// and its color matrix: the pane relative to the filtered region's origin.
+/// PATCH(diaryx): a [`Lens`] as the filter pass reads it, in the records after a filter's own
+/// and its color matrix, its panes relative to the filtered region's origin. In texels of
+/// four floats:
+///
+/// ```text
+/// 0  bezel       refraction  highlight  dispersion
+/// 1  smooth      panes       shadow dx  shadow dy
+/// 2  tint
+/// 3  shadow color
+/// 4  shadow blur melds(0|1)
+/// 8  the first pane: x0 y0 x1 y1
+/// 9  its radius
+/// 10 the second pane, and so on
+/// ```
 ///
 /// Keep in sync with `apply_lens` in `filter.wesl`!
-#[repr(C, align(16))]
-#[derive(Debug, Clone, Copy, PartialEq, Zeroable, Pod)]
-pub(crate) struct GpuLens {
-    /// `x0`, `y0`, `x1`, `y1`.
-    pub rect: [f32; 4],
-    pub radius: f32,
-    pub bezel: f32,
-    pub refraction: f32,
-    pub highlight: f32,
-    pub dispersion: f32,
-    pub _padding: [u32; 7],
-}
+#[derive(Debug, Clone)]
+pub(crate) struct GpuLens(Vec<GpuFilterData>);
 
 impl GpuLens {
+    /// The texel, counted from the lens's first, of its first pane.
+    const PANES_TEXEL: usize = 8;
+
     /// `lens`, in scene coordinates, for a filtered region whose origin is at `origin` there.
-    #[expect(clippy::cast_possible_truncation, reason = "scene coordinates fit")]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        reason = "scene coordinates and a count of panes fit"
+    )]
     pub(crate) fn new(lens: &Lens, origin: (u16, u16)) -> Self {
         let (ox, oy) = (f64::from(origin.0), f64::from(origin.1));
-        Self {
-            rect: [
-                (lens.rect.x0 - ox) as f32,
-                (lens.rect.y0 - oy) as f32,
-                (lens.rect.x1 - ox) as f32,
-                (lens.rect.y1 - oy) as f32,
+        let panes = &lens.panes[..lens.panes.len().min(Lens::MAX_PANES)];
+        let meld = lens.meld.unwrap_or(Meld {
+            smooth: 0.0,
+            tint: [0.0; 4],
+            shadow_offset: (0.0, 0.0),
+            shadow_blur: 0.0,
+            shadow: [0.0; 4],
+        });
+        let melds = if lens.meld.is_some() { 1.0 } else { 0.0 };
+        let mut texels: Vec<[f32; 4]> = alloc::vec![
+            [lens.bezel, lens.refraction, lens.highlight, lens.dispersion],
+            [
+                meld.smooth,
+                panes.len() as f32,
+                meld.shadow_offset.0,
+                meld.shadow_offset.1,
             ],
-            radius: lens.radius,
-            bezel: lens.bezel,
-            refraction: lens.refraction,
-            highlight: lens.highlight,
-            dispersion: lens.dispersion,
-            _padding: [0; 7],
+            meld.tint,
+            meld.shadow,
+            [meld.shadow_blur, melds, 0.0, 0.0],
+        ];
+        texels.resize(Self::PANES_TEXEL, [0.0; 4]);
+        for pane in panes {
+            texels.push([
+                (pane.rect.x0 - ox) as f32,
+                (pane.rect.y0 - oy) as f32,
+                (pane.rect.x1 - ox) as f32,
+                (pane.rect.y1 - oy) as f32,
+            ]);
+            texels.push([pane.radius, 0.0, 0.0, 0.0]);
         }
-    }
-
-    fn record(self) -> GpuFilterData {
-        bytemuck::cast(self)
+        // Whole records.
+        let per_record = FILTER_SIZE_BYTES / BYTES_PER_TEXEL;
+        texels.resize(texels.len().next_multiple_of(per_record), [0.0; 4]);
+        Self(
+            texels
+                .chunks_exact(per_record)
+                .map(|record| {
+                    let record: [[f32; 4]; FILTER_SIZE_BYTES / BYTES_PER_TEXEL] =
+                        record.try_into().unwrap();
+                    bytemuck::cast(record)
+                })
+                .collect(),
+        )
     }
 }
 
@@ -911,7 +996,7 @@ impl FilterContext {
             self.filters.extend(GpuColorMatrix::new(&matrix).records());
         }
         if let Some(lens) = lens {
-            self.filters.push(lens.record());
+            self.filters.extend(lens.0);
         }
 
         PreparedGpuFilter { data_offset, data }
@@ -1344,13 +1429,20 @@ mod tests {
 
     fn lens() -> Lens {
         Lens {
-            rect: vello_common::kurbo::Rect::new(10.0, 20.0, 110.0, 60.0),
-            radius: 20.0,
+            panes: alloc::vec![Pane {
+                rect: vello_common::kurbo::Rect::new(10.0, 20.0, 110.0, 60.0),
+                radius: 20.0,
+            }],
             bezel: 12.0,
             refraction: 16.0,
             highlight: 0.5,
             dispersion: 0.1,
+            meld: None,
         }
+    }
+
+    fn texels(records: &[GpuFilterData]) -> &[[f32; 4]] {
+        bytemuck::cast_slice(records)
     }
 
     #[test]
@@ -1365,11 +1457,55 @@ mod tests {
         );
 
         assert!(prepared.data.has_lens() && prepared.data.has_color_matrix());
-        // The blur's own record, the matrix's two, then the lens's.
-        assert_eq!(context.filters.len(), 4);
-        let stored: GpuLens = bytemuck::cast(context.filters[3]);
-        assert_eq!(stored.rect, [6.0, 12.0, 106.0, 52.0]);
-        assert_eq!((stored.radius, stored.bezel), (20.0, 12.0));
+        // The blur's own record, the matrix's two, then the lens's: its header's two and one
+        // of panes.
+        assert_eq!(context.filters.len(), 6);
+        let stored = texels(&context.filters[3..]);
+        assert_eq!(stored[0], [12.0, 16.0, 0.5, 0.1]);
+        // One pane, and no meld.
+        assert_eq!((stored[1][1], stored[4][1]), (1.0, 0.0));
+        assert_eq!(stored[8], [6.0, 12.0, 106.0, 52.0]);
+        assert_eq!(stored[9][0], 20.0);
+    }
+
+    #[test]
+    fn a_melding_lens_stores_every_pane_and_what_joins_them() {
+        let mut lens = lens();
+        lens.panes.extend([
+            Pane {
+                rect: vello_common::kurbo::Rect::new(120.0, 20.0, 160.0, 60.0),
+                radius: 20.0,
+            },
+            Pane {
+                rect: vello_common::kurbo::Rect::new(170.0, 20.0, 210.0, 60.0),
+                radius: 8.0,
+            },
+        ]);
+        lens.meld = Some(Meld {
+            smooth: 9.0,
+            tint: [0.4, 0.4, 0.4, 0.4],
+            shadow_offset: (0.0, 6.0),
+            shadow_blur: 18.0,
+            shadow: [0.0, 0.0, 0.0, 0.2],
+        });
+        let stored = GpuLens::new(&lens, (0, 0)).0;
+        // The header's two records, and two of panes: three panes of two texels each.
+        assert_eq!(stored.len(), 4);
+        let stored = texels(&stored);
+        assert_eq!(stored[1], [9.0, 3.0, 0.0, 6.0]);
+        assert_eq!(stored[2], [0.4; 4]);
+        assert_eq!((stored[4][0], stored[4][1]), (18.0, 1.0));
+        assert_eq!(stored[12], [170.0, 20.0, 210.0, 60.0]);
+        assert_eq!(stored[13][0], 8.0);
+    }
+
+    #[test]
+    fn a_lens_draws_no_more_panes_than_it_has_room_for() {
+        let mut lens = lens();
+        lens.panes = alloc::vec![lens.panes[0]; Lens::MAX_PANES + 5];
+        let stored = GpuLens::new(&lens, (0, 0)).0;
+        assert_eq!(texels(&stored)[1][1], Lens::MAX_PANES as f32);
+        assert_eq!(stored.len(), 2 + Lens::MAX_PANES / 2);
     }
 
     #[test]
@@ -1400,7 +1536,7 @@ mod tests {
         let prepared = context.push_with_lens(None, Some(GpuLens::new(&lens(), (0, 0))));
 
         assert!(prepared.data.has_lens() && !prepared.data.has_color_matrix());
-        assert_eq!(context.filters.len(), 2);
+        assert_eq!(context.filters.len(), 4);
         let mut plan = FilterPassPlan::default();
         plan.init([filter_op(prepared.data, 0)], SizeU16::new(64));
         assert_eq!(
@@ -1414,12 +1550,30 @@ mod tests {
 
     #[test]
     fn a_lens_is_scaled_with_its_layer() {
-        let scaled = lens().transformed(&vello_common::kurbo::Affine::scale(2.0));
-        assert_eq!(
-            scaled.rect,
-            vello_common::kurbo::Rect::new(20.0, 40.0, 220.0, 120.0)
+        let mut lens = lens();
+        lens.meld = Some(Meld {
+            smooth: 9.0,
+            tint: [0.4; 4],
+            shadow_offset: (1.0, 6.0),
+            shadow_blur: 18.0,
+            shadow: [0.0, 0.0, 0.0, 0.2],
+        });
+        let scaled = lens.transformed(
+            &(vello_common::kurbo::Affine::translate((5.0, 5.0))
+                * vello_common::kurbo::Affine::scale(2.0)),
         );
-        assert_eq!((scaled.radius, scaled.bezel, scaled.refraction), (40.0, 24.0, 32.0));
+        assert_eq!(
+            scaled.panes[0].rect,
+            vello_common::kurbo::Rect::new(25.0, 45.0, 225.0, 125.0)
+        );
+        assert_eq!(
+            (scaled.panes[0].radius, scaled.bezel, scaled.refraction),
+            (40.0, 24.0, 32.0)
+        );
         assert_eq!((scaled.highlight, scaled.dispersion), (0.5, 0.1));
+        // A shadow's offset is scaled and not moved.
+        let meld = scaled.meld.unwrap();
+        assert_eq!((meld.smooth, meld.shadow_blur), (18.0, 36.0));
+        assert_eq!(meld.shadow_offset, (2.0, 12.0));
     }
 }
