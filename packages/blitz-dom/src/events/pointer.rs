@@ -60,6 +60,10 @@ pub(crate) enum DragMode {
     Panning(PanState),
     /// We are currently dragging a scrollbar thumb
     ScrollbarDrag(ScrollbarDragState),
+    /// A finger's drag that is the page's and no pan: it set off along an axis that
+    /// `touch-action` keeps from panning (across a slider that is `pan-y`), so nothing pans for
+    /// the rest of the touch, however the finger wanders, as in a browser.
+    Held,
 }
 
 impl DragMode {
@@ -166,6 +170,10 @@ impl PanState {
 /// per-axis at that scroller: `touch-action` values on elements *above* it do not restrict pans it
 /// handles. `touch-action: none` blocks panning entirely, `pan-x`/`pan-y` restrict it to a single
 /// axis, and `auto` / `manipulation` permit both.
+/// How far a finger goes, in CSS pixels, before the way it set off is read, where `touch-action`
+/// lets only one axis pan.
+const TOUCH_DIRECTION_SLOP: f32 = 6.0;
+
 fn touch_action_pan_axes(doc: &BaseDocument, node_id: NodeId) -> (bool, bool) {
     let pan_x_flags = TouchAction::AUTO | TouchAction::MANIPULATION | TouchAction::PAN_X;
     let pan_y_flags = TouchAction::AUTO | TouchAction::MANIPULATION | TouchAction::PAN_Y;
@@ -239,9 +247,26 @@ pub(crate) fn handle_pointermove(
                 }
                 PointerKind::Finger => {
                     let (allow_x, allow_y) = touch_action_pan_axes(doc, target);
-                    // If `touch-action` forbids panning on both axes (e.g. `touch-action: none`)
-                    // there is nothing to scroll, so don't enter the panning drag mode.
-                    if allow_x || allow_y {
+                    // Where only one axis may pan, which way the finger set off decides the
+                    // whole touch: along that axis it pans, across it the drag is the page's
+                    // (a slider's thumb, a sheet's grabber) and a drift the other way later
+                    // pans nothing. A finger's first pixels say little of where it is going,
+                    // so that is read once it has gone a little further.
+                    let one_axis = allow_x != allow_y;
+                    let far_enough = dx.abs().max(dy.abs()) > TOUCH_DIRECTION_SLOP;
+                    let along_allowed = if dx.abs() > dy.abs() {
+                        allow_x
+                    } else {
+                        allow_y
+                    };
+                    if one_axis && !far_enough {
+                        // Not yet known.
+                    } else if one_axis && !along_allowed {
+                        doc.drag_mode = DragMode::Held;
+                    } else if allow_x || allow_y {
+                        // If `touch-action` forbids panning on both axes (e.g. `touch-action:
+                        // none`) there is nothing to scroll, so don't enter the panning drag
+                        // mode.
                         doc.drag_mode = DragMode::Panning(PanState {
                             target,
                             last_x: event.screen_x(),

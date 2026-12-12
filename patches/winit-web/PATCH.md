@@ -48,7 +48,10 @@ invisible. Its module documentation has the detail.
   on the press, before there is a tap to answer in, and its request was
   refused, so a field in a page drawn by Blitz raised no keyboard. A finger
   that moves off more than 10 pixels (a scroll that began on the field) or
-  is cancelled drops the request, and so does a `Disable`.
+  is cancelled drops the request, and so does a `Disable`. A finger's is
+  honoured at its `touchend`, not its `pointerup`, and so is one asked for
+  during the `pointerup`: on an iPhone a focus given in a pointer event's
+  handler moved the focus and raised no keyboard.
 - With a real keyboard, `Enable` is always honoured, and a click on the
   canvas gives the textarea its focus back while the IME is enabled.
 - Focus moving between the canvas and the textarea is not a window losing

@@ -343,6 +343,13 @@ And a text input pressed while it already has the focus asks for its
 keyboard again (`blitz-dom`, `set_focus_to`): a keyboard a person put away
 leaves the focus where it was, and nothing asked for it back.
 
+And a finger that sets off across an element whose `touch-action` lets
+only the other axis pan (a slider that is `pan-y`) keeps its drag for the
+whole touch, as in a browser: a drift along the other axis later pans
+nothing. Before, any move past two pixels began a pan, and the first drift
+scrolled the page out from under the thumb (`blitz-dom`,
+`events/pointer.rs`).
+
 And fonts for the text inside SVG images, which usvg sets from a font
 database of its own holding only the system's fonts: `add_svg_fonts` adds a
 host's, and a generic family the database lacks falls back to the first of
