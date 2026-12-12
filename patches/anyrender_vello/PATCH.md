@@ -32,8 +32,8 @@ one is shown. The cost is up to a frame more between input and the screen,
 and one more drawable's memory. `src/window_renderer.rs`, marked
 `PATCH(diaryx)`.
 
-anyrender_vello_hybrid, the renderer for the iOS Simulator, has the same
-default of 1 and is not patched.
+anyrender_vello_gpu had the same default of 1, and has this one now
+(`patches/anyrender_vello_gpu/PATCH.md`).
 
 ## No GPU
 

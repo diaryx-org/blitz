@@ -107,6 +107,32 @@ drawn on the GPU with no window and read back as RGBA, so that what only
 this renderer draws (backdrops, glass) can be looked at and tested without
 one. Not on wasm, which cannot block for a device.
 
+## A window's frames
+
+Three defaults, so that an app built on dioxus-native, which sets none of
+them, gets them (`src/common/options.rs`, `src/wgpu/window_renderer.rs`,
+`PATCH(diaryx)`):
+
+- **Glyph caching is on.** Off, every glyph in view is flattened and
+  rasterized on the CPU again each frame. `examples/paint_bench` on a
+  viewport of prose at 2732 x 1536 (Asahi, M3 Pro, 2026-12-11): 2.85 ms to
+  build the scene and 1.9 ms to draw it with caching off, 0.45 ms and
+  1.05 ms with it on, where classic vello took 0.11 ms and 2.4 ms. The two
+  images differ by at most 1 in 255. Upstream still calls the atlas
+  experimental; a run it cannot serve (skewed, stroked, not a solid color,
+  or above the atlas's largest font size) is drawn as before.
+- **A frame latency of 2**, as `patches/anyrender_vello` has and for its
+  reason: a frame is drawn while the one before waits to be shown.
+- **No wait for the GPU after presenting**, the same change as
+  `patches/anyrender_vello`'s: `PollType::Poll`, where `render` blocked
+  until the GPU had finished the frame. In flower's editor that wait was
+  2.5 ms of every frame.
+
+None of this makes up for paths that are not glyphs: flower's pages are
+SVG pictures whose glyphs are outlines, some 1900 `fill_path` a frame,
+which vello_gpu rasterizes on the CPU each frame (about 13 ms of a 15 ms
+frame there, 2026-12-12, where classic vello's whole frame is 6.4 ms).
+
 ## What it does not do
 
 The atlas grows to 8 pages of 4096 × 4096; a bitmap glyph that finds none

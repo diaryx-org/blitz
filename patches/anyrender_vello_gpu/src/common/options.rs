@@ -18,7 +18,8 @@ pub struct VelloGpuRendererOptions {
     pub desired_maximum_frame_latency: u32,
     /// Whether to cache rasterized glyphs in Vello's glyph atlas.
     ///
-    /// Defaults to `false`.
+    /// PATCH(diaryx): defaults to `true`, where upstream's is `false`: without it every glyph
+    /// in view is rasterized on the CPU again each frame (PATCH.md).
     ///
     /// Note: Vello considers atlas-backed glyph caching experimental.
     pub glyph_caching: bool,
@@ -32,8 +33,11 @@ impl Default for VelloGpuRendererOptions {
             render_settings: RenderSettings::default(),
             base_color: Color::WHITE,
             composite_alpha_mode: anyrender::CompositeAlphaMode::Auto,
-            desired_maximum_frame_latency: 1,
-            glyph_caching: false,
+            // PATCH(diaryx): 2 and not 1, as anyrender_vello's here: a frame is drawn while
+            // the one before waits to be shown (PATCH.md).
+            desired_maximum_frame_latency: 2,
+            // PATCH(diaryx): on (PATCH.md).
+            glyph_caching: true,
         }
     }
 }
@@ -85,7 +89,7 @@ impl VelloGpuRendererOptions {
 
     /// Enable or disable caching of rasterized glyphs in Vello's glyph atlas.
     ///
-    /// Defaults to `false`.
+    /// Defaults to `true` (PATCH(diaryx)).
     ///
     /// Note: Vello considers atlas-backed glyph caching experimental.
     pub fn glyph_caching(self, glyph_caching: bool) -> Self {
