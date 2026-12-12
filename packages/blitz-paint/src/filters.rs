@@ -6,8 +6,6 @@ pub(crate) use style::computed_values::filter::single_value::T as StyloFilter;
 use style::properties::ComputedValues;
 
 use anyrender::filters::color_transformation::ColorMatrix;
-use anyrender::filters::displacement::{ColorChannel, DisplacementMapFilter};
-use anyrender::filters::lighting::{DistantLightSource, LightSource, SpecularLightingFilter};
 use anyrender::filters::{Filter, FilterEffect};
 use kurbo::Rect;
 
@@ -24,6 +22,8 @@ use kurbo::Rect;
 /// Blitz drops the `filter` it cannot parse and draws the `<filter>` the custom property names,
 /// after the property's own functions if it has any. A custom property is inherited, so one
 /// the parent holds the same is taken as inherited, not set, and not drawn again.
+///
+/// Lengths are CSS pixels, drawn `scale` device pixels each.
 pub(crate) fn convert_filters(
     filters: &[StyloFilter],
     styles: &ComputedValues,
@@ -31,83 +31,33 @@ pub(crate) fn convert_filters(
     custom_property: &str,
     dom: &BaseDocument,
     bounds: Rect,
+    scale: f64,
 ) -> Option<Filter> {
-    let mut effects: Vec<FilterEffect> = filters.iter().filter_map(convert_single_filter).collect();
+    let effects = filter_effects(filters, styles, parent_styles, custom_property, dom, scale);
+    (!effects.is_empty()).then(|| Filter::linear_list(effects, bounds))
+}
+
+/// The steps of [`convert_filters`]'s filter, in order.
+pub(crate) fn filter_effects(
+    filters: &[StyloFilter],
+    styles: &ComputedValues,
+    parent_styles: Option<&ComputedValues>,
+    custom_property: &str,
+    dom: &BaseDocument,
+    scale: f64,
+) -> Vec<FilterEffect> {
+    let scale = scale as f32;
+    let mut effects: Vec<FilterEffect> = filters
+        .iter()
+        .filter_map(|filter| convert_single_filter(filter, scale))
+        .collect();
     let id = custom_filter_id(styles, custom_property);
     let inherited = id.is_some()
         && parent_styles.is_some_and(|parent| custom_filter_id(parent, custom_property) == id);
     if let Some(id) = id.filter(|_| !inherited) {
-        effects.extend(svg_filter_effects(&id, dom));
+        effects.extend(svg_filter_effects(&id, dom, scale));
     }
-
-    (!effects.is_empty()).then(|| Filter::linear_list(effects, bounds))
-}
-
-/// The glass an element's backdrop is seen through, as `--blitz-glass` gives it, for the end
-/// of its backdrop filter.
-///
-/// ```css
-/// backdrop-filter: blur(3px) saturate(1.6);
-/// --blitz-glass: 28px 18px 0.7 0.06; /* refraction, bezel, highlight, dispersion */
-/// ```
-///
-/// The element's border box is a pane of glass, flat but for a bevel `bezel` wide inside its
-/// edge. The bevel bends what is under the pane toward its middle, by up to `refraction` at
-/// the edge, and its rim catches a light `highlight` bright, from 0 to 1 (0.6 if left out).
-/// `dispersion`, 0 if left out, is how far red and blue part from green there, as a share of
-/// the bend. A renderer that draws no glass draws the backdrop filter without it.
-///
-/// anyrender has no effect for glass, so it is carried as the two SVG primitives a page would
-/// build it from, a displacement map and a specular light, whose map and lit surface are the
-/// pane's own bevel (anyrender_vello_gpu's `backdrop_lens` reads them back).
-///
-/// A custom property is inherited, so one the parent holds the same is taken as inherited,
-/// not set, and gives no glass.
-pub(crate) fn glass_effects(
-    styles: &ComputedValues,
-    parent_styles: Option<&ComputedValues>,
-) -> Vec<FilterEffect> {
-    let value = |styles: &ComputedValues| {
-        styles
-            .custom_properties()
-            .get_for_cssom(&Atom::from("blitz-glass"))
-            .map(|value| value.to_variable_value().css.trim().to_owned())
-    };
-    let Some(glass) = value(styles) else {
-        return Vec::new();
-    };
-    if parent_styles.is_some_and(|parent| value(parent).as_ref() == Some(&glass)) {
-        return Vec::new();
-    }
-
-    let numbers: Vec<f32> = glass
-        .split_whitespace()
-        .map_while(|part| part.strip_suffix("px").unwrap_or(part).parse().ok())
-        .collect();
-    let (Some(&refraction), Some(&bezel)) = (numbers.first(), numbers.get(1)) else {
-        return Vec::new();
-    };
-    let highlight = numbers.get(2).copied().unwrap_or(0.6);
-    let dispersion = numbers.get(3).copied().unwrap_or(0.0);
-
-    vec![
-        FilterEffect::DisplacementMap(DisplacementMapFilter {
-            scale: refraction,
-            x_channel: ColorChannel::Red,
-            y_channel: ColorChannel::Green,
-        }),
-        FilterEffect::SpecularLighting(SpecularLightingFilter {
-            surface_scale: bezel,
-            specular_constant: highlight,
-            specular_exponent: 1.0,
-            kernel_unit_length: dispersion,
-            light_source: LightSource::Distant(DistantLightSource {
-                azimuth: 225.0,
-                elevation: 45.0,
-            }),
-            lighting_color: color::palette::css::WHITE,
-        }),
-    ]
+    effects
 }
 
 /// The id a `url(#id)` in the custom property names, if it holds one.
@@ -126,9 +76,9 @@ fn custom_filter_id(styles: &ComputedValues, custom_property: &str) -> Option<St
     Some(url.strip_prefix('#')?.to_owned())
 }
 
-pub(crate) fn convert_single_filter(filter: &StyloFilter) -> Option<FilterEffect> {
+pub(crate) fn convert_single_filter(filter: &StyloFilter, scale: f32) -> Option<FilterEffect> {
     Some(match filter {
-        StyloFilter::Blur(radius) => FilterEffect::blur(radius.px()),
+        StyloFilter::Blur(radius) => FilterEffect::blur(radius.px() * scale),
         StyloFilter::Brightness(amount) => FilterEffect::brightness(amount.0),
         StyloFilter::Contrast(amount) => FilterEffect::contrast(amount.0),
         StyloFilter::Grayscale(amount) => FilterEffect::grayscale(amount.0),
@@ -138,9 +88,9 @@ pub(crate) fn convert_single_filter(filter: &StyloFilter) -> Option<FilterEffect
         StyloFilter::Saturate(amount) => FilterEffect::saturate(amount.0),
         StyloFilter::Sepia(amount) => FilterEffect::sepia(amount.0),
         StyloFilter::DropShadow(shadow) => FilterEffect::drop_shadow(
-            shadow.horizontal.px(),
-            shadow.vertical.px(),
-            shadow.blur.px(),
+            shadow.horizontal.px() * scale,
+            shadow.vertical.px() * scale,
+            shadow.blur.px() * scale,
             // TODO: pass in correct currentColor
             shadow
                 .color
@@ -158,9 +108,10 @@ pub(crate) fn convert_single_filter(filter: &StyloFilter) -> Option<FilterEffect
 /// before it: `feGaussianBlur`, `feColorMatrix` (`matrix`, `saturate`, `hueRotate`) and
 /// `feOffset`. That covers a blur sharpened by an alpha matrix, which merges blurred shapes
 /// into one (the "gooey" effect). `in`, `result`, the filter region and `primitiveUnits` are
-/// not read: lengths are taken as CSS pixels, as `userSpaceOnUse` gives them. A primitive of
+/// not read: lengths are taken as CSS pixels, as `userSpaceOnUse` gives them, and drawn
+/// `scale` device pixels each. A primitive of
 /// any other kind ends the chain; an id that names no `<filter>` gives none.
-fn svg_filter_effects(id: &str, dom: &BaseDocument) -> Vec<FilterEffect> {
+fn svg_filter_effects(id: &str, dom: &BaseDocument, scale: f32) -> Vec<FilterEffect> {
     let mut effects = Vec::new();
 
     let Some(filter) = dom
@@ -195,8 +146,8 @@ fn svg_filter_effects(id: &str, dom: &BaseDocument) -> Vec<FilterEffect> {
             "feGaussianBlur" => {
                 // One deviation for both axes; of two, their mean, as anyrender's blur takes one.
                 match numbers("stdDeviation").as_slice() {
-                    [both] => FilterEffect::blur(*both),
-                    [x, y] => FilterEffect::blur((x + y) / 2.0),
+                    [both] => FilterEffect::blur(*both * scale),
+                    [x, y] => FilterEffect::blur((x + y) / 2.0 * scale),
                     _ => break,
                 }
             }
@@ -220,8 +171,8 @@ fn svg_filter_effects(id: &str, dom: &BaseDocument) -> Vec<FilterEffect> {
                 _ => break,
             },
             "feOffset" => {
-                let dx = numbers("dx").first().copied().unwrap_or(0.0);
-                let dy = numbers("dy").first().copied().unwrap_or(0.0);
+                let dx = numbers("dx").first().copied().unwrap_or(0.0) * scale;
+                let dy = numbers("dy").first().copied().unwrap_or(0.0) * scale;
                 FilterEffect::Offset(kurbo::Vec2::new(dx.into(), dy.into()))
             }
             _ => break,

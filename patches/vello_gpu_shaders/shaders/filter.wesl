@@ -109,16 +109,77 @@ fn sample_source_linear(
     return textureSampleLevel(source_texture, linear_sampler, uv, 0.0);
 }
 
+// The texel, counted from a lens's first, of its first pane. Keep in sync with
+// `GpuLens::PANES_TEXEL` in vello_gpu/src/filter.rs.
+const LENS_PANES_TEXEL: u32 = 8u;
+
+/// PATCH(diaryx): how far `pos` is outside the lens's glass (negative inside it), and which
+/// way is out, as `(distance, out.x, out.y)`.
+///
+/// The glass is the union of the lens's panes, each a rounded rectangle. With `smooth` the
+/// union is a smooth one: where two panes come within that distance a neck joins them, and
+/// the way out turns evenly from one's to the other's across it. A lone pane that does not
+/// meld has corners no tighter than its bevel, so that the bevel turns a square corner
+/// evenly.
+fn lens_field(
+    texel_offset: u32,
+    at: u32,
+    pos: vec2<f32>,
+    count: u32,
+    smooth_by: f32,
+    bezel: f32,
+    melds: bool,
+) -> vec3<f32> {
+    var distance = 1.0e9;
+    var outward = vec2<f32>(0.0, 1.0);
+    for (var i = 0u; i < count; i++) {
+        let rect = bitcast<vec4<f32>>(load_filter_texel(texel_offset, at + LENS_PANES_TEXEL + 2u * i));
+        let corner = bitcast<f32>(load_filter_texel(texel_offset, at + LENS_PANES_TEXEL + 2u * i + 1u).x);
+        let half_size = (rect.zw - rect.xy) * 0.5;
+        let short_half = min(half_size.x, half_size.y);
+        let radius = min(select(max(corner, bezel), corner, melds), short_half);
+        let p = pos - (rect.xy + half_size);
+        let q = abs(p) - half_size + vec2<f32>(radius);
+        let pane_distance = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+        var pane_outward = vec2<f32>(0.0, 1.0);
+        if q.x > 0.0 && q.y > 0.0 {
+            pane_outward = normalize(q);
+        } else if q.x > q.y {
+            pane_outward = vec2<f32>(1.0, 0.0);
+        }
+        pane_outward *= select(vec2<f32>(-1.0), vec2<f32>(1.0), p >= vec2<f32>(0.0));
+
+        if i == 0u {
+            distance = pane_distance;
+            outward = pane_outward;
+        } else if smooth_by > 0.001 {
+            // The polynomial smooth minimum: `h` is 1 where only the body so far counts.
+            let h = clamp(0.5 + 0.5 * (pane_distance - distance) / smooth_by, 0.0, 1.0);
+            distance = mix(pane_distance, distance, h) - smooth_by * h * (1.0 - h);
+            outward = mix(pane_outward, outward, h);
+        } else if pane_distance < distance {
+            distance = pane_distance;
+            outward = pane_outward;
+        }
+    }
+    let size = length(outward);
+    return vec3<f32>(distance, select(vec2<f32>(0.0, 1.0), outward / size, size > 0.0001));
+}
+
 /// PATCH(diaryx): the source seen through the filter's lens (`GpuLens` in
-/// vello_gpu/src/filter.rs): a rounded rectangle of glass, flat in the middle, its rim a convex
-/// bevel `bezel` wide.
+/// vello_gpu/src/filter.rs): panes of glass, flat in the middle, their rim a convex bevel
+/// `bezel` wide.
 ///
 /// The bevel's height across its width is a squircle's, `(1 - (1 - t)^4)^(1/4)`, upright at the
 /// edge and level where it meets the flat. A ray straight down through it is bent toward the
 /// normal by Snell's law, so each pixel of the bevel shows the source from further in, by up to
-/// `refraction` at the edge: the rim holds a squeezed picture of what is under the pane, and
+/// `refraction` at the edge: the rim holds a squeezed picture of what is under the glass, and
 /// nothing from outside it is read. Red and blue are bent a little more and less than green.
 /// The rim's outermost pixels catch a light from the top left, and its reflection opposite.
+///
+/// A lens that melds draws its glass as one body (`lens_field`), tinted, and outside the body
+/// only the shadow it casts, over nothing: the pass's result is drawn over the backdrop it was
+/// read from. One that does not leaves its one pane's outline to the layer's clip.
 fn apply_lens(
     texel_offset: u32,
     source_origin: vec2<u32>,
@@ -127,56 +188,66 @@ fn apply_lens(
 ) -> vec4<f32> {
     let header = load_filter_texel(texel_offset, 0u).x;
     let at = COLOR_MATRIX_TEXEL + select(0u, 8u, (header & HAS_COLOR_MATRIX_BIT) != 0u);
-    let rect = bitcast<vec4<f32>>(load_filter_texel(texel_offset, at));
-    // The radius, the bezel, the refraction and the highlight.
-    let shape = bitcast<vec4<f32>>(load_filter_texel(texel_offset, at + 1u));
-    let dispersion = bitcast<f32>(load_filter_texel(texel_offset, at + 2u).x);
+    // The bezel, the refraction, the highlight and the dispersion.
+    let shape = bitcast<vec4<f32>>(load_filter_texel(texel_offset, at));
+    // The smoothing, the number of panes and the shadow's offset.
+    let body = bitcast<vec4<f32>>(load_filter_texel(texel_offset, at + 1u));
+    let more = bitcast<vec4<f32>>(load_filter_texel(texel_offset, at + 4u));
+    let count = u32(body.y);
+    let melds = more.y > 0.5;
 
     let pos = rel_coord + vec2<f32>(0.5);
-    let half_size = (rect.zw - rect.xy) * 0.5;
-    let short_half = min(half_size.x, half_size.y);
-    let bezel = min(shape.y, short_half);
-    let flat = sample_source_linear(source_origin, source_size, pos);
-    if bezel <= 0.0 {
-        return flat;
+    var bezel = shape.x;
+    if !melds {
+        let rect = bitcast<vec4<f32>>(load_filter_texel(texel_offset, at + LENS_PANES_TEXEL));
+        bezel = min(bezel, min(rect.z - rect.x, rect.w - rect.y) * 0.5);
+    }
+    let field = lens_field(texel_offset, at, pos, count, body.x, bezel, melds);
+    let depth = -field.x;
+    let outward = field.yz;
+
+    var color = sample_source_linear(source_origin, source_size, pos);
+    var light = 0.0;
+    if bezel > 0.0 && depth > 0.0 && depth < bezel {
+        let u = 1.0 - depth / bezel;
+        let u3 = u * u * u;
+        let slope = u3 / pow(max(1.0 - u3 * u, 0.0001), 0.75);
+        let incidence = atan(slope);
+        let bend = tan(incidence - asin(sin(incidence) / LENS_IOR)) / LENS_MAX_BEND;
+        let shift = -outward * shape.y * bend;
+
+        color = sample_source_linear(source_origin, source_size, pos + shift);
+        let dispersion = shape.w;
+        if dispersion > 0.0 {
+            color.r = sample_source_linear(source_origin, source_size, pos + shift * (1.0 + dispersion)).r;
+            color.b = sample_source_linear(source_origin, source_size, pos + shift * (1.0 - dispersion)).b;
+        }
+
+        // The light: a line on the rim's outermost pixels, brightest where the rim faces the
+        // light or faces away from it, and a faint sheen across the rest of the bevel.
+        let facing = abs(dot(outward, vec2<f32>(-0.70710678, -0.70710678)));
+        let line = 1.0 - smoothstep(0.0, max(1.5, bezel * 0.08), depth);
+        light = clamp(shape.z * (line * (0.2 + 0.8 * facing * facing) + 0.12 * u3 * facing), 0.0, 1.0);
+    }
+    if !melds {
+        return color + (vec4<f32>(1.0) - color) * light;
     }
 
-    // How deep in the pane the pixel is, and which way is out. The bevel follows corners no
-    // tighter than itself, so that it turns a square corner smoothly.
-    let p = pos - (rect.xy + half_size);
-    let radius = min(max(shape.x, bezel), short_half);
-    let q = abs(p) - half_size + vec2<f32>(radius);
-    let depth = radius - length(max(q, vec2<f32>(0.0))) - min(max(q.x, q.y), 0.0);
-    if depth <= 0.0 || depth >= bezel {
-        return flat;
+    // The glass's own color over what shows through it, then the light on its rim.
+    let tint = bitcast<vec4<f32>>(load_filter_texel(texel_offset, at + 2u));
+    color = tint + color * (1.0 - tint.a);
+    color += (vec4<f32>(1.0) - color) * light;
+    // The body's edge, and past it the shadow it casts.
+    let coverage = clamp(depth + 0.5, 0.0, 1.0);
+    var shadow = bitcast<vec4<f32>>(load_filter_texel(texel_offset, at + 3u));
+    if shadow.a > 0.0 && coverage < 1.0 {
+        let from_shadow = lens_field(texel_offset, at, pos - body.zw, count, body.x, bezel, melds).x;
+        let fade = clamp(0.5 - from_shadow / max(more.x, 0.001), 0.0, 1.0);
+        shadow *= fade * fade * (3.0 - 2.0 * fade);
+    } else {
+        shadow = vec4<f32>(0.0);
     }
-    var outward = vec2<f32>(0.0, 1.0);
-    if q.x > 0.0 && q.y > 0.0 {
-        outward = normalize(q);
-    } else if q.x > q.y {
-        outward = vec2<f32>(1.0, 0.0);
-    }
-    outward *= select(vec2<f32>(-1.0), vec2<f32>(1.0), p >= vec2<f32>(0.0));
-
-    let u = 1.0 - depth / bezel;
-    let u3 = u * u * u;
-    let slope = u3 / pow(max(1.0 - u3 * u, 0.0001), 0.75);
-    let incidence = atan(slope);
-    let bend = tan(incidence - asin(sin(incidence) / LENS_IOR)) / LENS_MAX_BEND;
-    let shift = -outward * shape.z * bend;
-
-    var color = sample_source_linear(source_origin, source_size, pos + shift);
-    if dispersion > 0.0 {
-        color.r = sample_source_linear(source_origin, source_size, pos + shift * (1.0 + dispersion)).r;
-        color.b = sample_source_linear(source_origin, source_size, pos + shift * (1.0 - dispersion)).b;
-    }
-
-    // The light: a line on the rim's outermost pixels, brightest where the rim faces the light
-    // or faces away from it, and a faint sheen across the rest of the bevel.
-    let facing = abs(dot(outward, vec2<f32>(-0.70710678, -0.70710678)));
-    let line = 1.0 - smoothstep(0.0, max(1.5, bezel * 0.08), depth);
-    let light = shape.w * (line * (0.2 + 0.8 * facing * facing) + 0.12 * u3 * facing);
-    return color + (vec4<f32>(1.0) - color) * clamp(light, 0.0, 1.0);
+    return color * coverage + shadow * (1.0 - coverage);
 }
 
 // Keep in sync with FILTER_ATLAS_PADDING in vello_gpu/src/filter.rs.

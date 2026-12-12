@@ -83,15 +83,13 @@ step's.
 ## Glass
 
 anyrender has no effect for glass, and its filter types are published, so a
-backdrop filter asks for a lens (`patches/vello_gpu/PATCH.md`) with the two
-SVG primitives a page would build one from, which nothing drew before: a
-`DisplacementMap` (`scale`: the refraction) and a `SpecularLighting`
-(`surface_scale`: the bezel; `specular_constant`: the highlight;
-`kernel_unit_length`: the dispersion). `backdrop_lens`
-(`src/common/filters.rs`) reads them back and takes the pane from the
-layer's clip: a rounded rectangle if the clip is one (`blitz-paint` passes
-one for glass), else its bounding box. Both scene painters pass it to
-`push_layer_with_backdrop`.
+backdrop filter asks for a lens (`patches/vello_gpu/PATCH.md`) with a step
+that cannot be mistaken for itself and that nothing drew before: a
+`ConvolveMatrix` of no columns and no rows, whose values are the glass, its
+panes and what melds them (`blitz-paint/src/glass.rs` writes them).
+`backdrop_lens` (`src/common/filters.rs`) reads them back, and both scene
+painters pass the lens to `push_layer_with_backdrop`. The layer's clip is
+the one pane's outline, or a box round a body that melds.
 
 ## Into an image
 
