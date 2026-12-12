@@ -113,14 +113,19 @@ fn sample_source_linear(
 // `GpuLens::PANES_TEXEL` in vello_gpu/src/filter.rs.
 const LENS_PANES_TEXEL: u32 = 8u;
 
-/// PATCH(diaryx): how far `pos` is outside the lens's glass (negative inside it), and which
-/// way is out, as `(distance, out.x, out.y)`.
+// How many texels a pane takes: its rectangle, its radius, its tint.
+const LENS_PANE_TEXELS: u32 = 3u;
+
+/// PATCH(diaryx): where `pos` is in the lens's glass: how far outside it (negative inside),
+/// and which way is out, as `(distance, out.x, out.y)`; and through `tint_there`, the glass's
+/// color there. (Not a struct: the crate's lints keep them out of fragment shaders, where
+/// some drivers halve their precision.)
 ///
 /// The glass is the union of the lens's panes, each a rounded rectangle. With `smooth` the
 /// union is a smooth one: where two panes come within that distance a neck joins them, and
-/// the way out turns evenly from one's to the other's across it. A lone pane that does not
-/// meld has corners no tighter than its bevel, so that the bevel turns a square corner
-/// evenly.
+/// the way out and the tint turn evenly from one's to the other's across it. A lone pane that
+/// does not meld has corners no tighter than its bevel, so that the bevel turns a square
+/// corner evenly.
 fn lens_field(
     texel_offset: u32,
     at: u32,
@@ -129,12 +134,16 @@ fn lens_field(
     smooth_by: f32,
     bezel: f32,
     melds: bool,
+    tint_there: ptr<function, vec4<f32>>,
 ) -> vec3<f32> {
     var distance = 1.0e9;
     var outward = vec2<f32>(0.0, 1.0);
+    var tint = vec4<f32>(0.0);
     for (var i = 0u; i < count; i++) {
-        let rect = bitcast<vec4<f32>>(load_filter_texel(texel_offset, at + LENS_PANES_TEXEL + 2u * i));
-        let corner = bitcast<f32>(load_filter_texel(texel_offset, at + LENS_PANES_TEXEL + 2u * i + 1u).x);
+        let pane = at + LENS_PANES_TEXEL + LENS_PANE_TEXELS * i;
+        let rect = bitcast<vec4<f32>>(load_filter_texel(texel_offset, pane));
+        let corner = bitcast<f32>(load_filter_texel(texel_offset, pane + 1u).x);
+        let pane_tint = bitcast<vec4<f32>>(load_filter_texel(texel_offset, pane + 2u));
         let half_size = (rect.zw - rect.xy) * 0.5;
         let short_half = min(half_size.x, half_size.y);
         let radius = min(select(max(corner, bezel), corner, melds), short_half);
@@ -152,17 +161,21 @@ fn lens_field(
         if i == 0u {
             distance = pane_distance;
             outward = pane_outward;
+            tint = pane_tint;
         } else if smooth_by > 0.001 {
             // The polynomial smooth minimum: `h` is 1 where only the body so far counts.
             let h = clamp(0.5 + 0.5 * (pane_distance - distance) / smooth_by, 0.0, 1.0);
             distance = mix(pane_distance, distance, h) - smooth_by * h * (1.0 - h);
             outward = mix(pane_outward, outward, h);
+            tint = mix(pane_tint, tint, h);
         } else if pane_distance < distance {
             distance = pane_distance;
             outward = pane_outward;
+            tint = pane_tint;
         }
     }
     let size = length(outward);
+    *tint_there = tint;
     return vec3<f32>(distance, select(vec2<f32>(0.0, 1.0), outward / size, size > 0.0001));
 }
 
@@ -177,7 +190,8 @@ fn lens_field(
 /// nothing from outside it is read. Red and blue are bent a little more and less than green.
 /// The rim's outermost pixels catch a light from the top left, and its reflection opposite.
 ///
-/// A lens that melds draws its glass as one body (`lens_field`), tinted, and outside the body
+/// A lens that melds draws its glass as one body (`lens_field`), each pane's part tinted as
+/// that pane is, and outside the body
 /// only the shadow it casts, over nothing: the pass's result is drawn over the backdrop it was
 /// read from. One that does not leaves its one pane's outline to the layer's clip.
 fn apply_lens(
@@ -202,7 +216,8 @@ fn apply_lens(
         let rect = bitcast<vec4<f32>>(load_filter_texel(texel_offset, at + LENS_PANES_TEXEL));
         bezel = min(bezel, min(rect.z - rect.x, rect.w - rect.y) * 0.5);
     }
-    let field = lens_field(texel_offset, at, pos, count, body.x, bezel, melds);
+    var tint = vec4<f32>(0.0);
+    let field = lens_field(texel_offset, at, pos, count, body.x, bezel, melds, &tint);
     let depth = -field.x;
     let outward = field.yz;
 
@@ -234,14 +249,14 @@ fn apply_lens(
     }
 
     // The glass's own color over what shows through it, then the light on its rim.
-    let tint = bitcast<vec4<f32>>(load_filter_texel(texel_offset, at + 2u));
     color = tint + color * (1.0 - tint.a);
     color += (vec4<f32>(1.0) - color) * light;
     // The body's edge, and past it the shadow it casts.
     let coverage = clamp(depth + 0.5, 0.0, 1.0);
     var shadow = bitcast<vec4<f32>>(load_filter_texel(texel_offset, at + 3u));
     if shadow.a > 0.0 && coverage < 1.0 {
-        let from_shadow = lens_field(texel_offset, at, pos - body.zw, count, body.x, bezel, melds).x;
+        var unused = vec4<f32>(0.0);
+        let from_shadow = lens_field(texel_offset, at, pos - body.zw, count, body.x, bezel, melds, &unused).x;
         let fade = clamp(0.5 - from_shadow / max(more.x, 0.001), 0.0, 1.0);
         shadow *= fade * fade * (3.0 - 2.0 * fade);
     } else {

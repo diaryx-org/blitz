@@ -70,14 +70,15 @@ pub(crate) fn convert_filter_effect(effect: &FilterEffect) -> Option<FilterPrimi
 ///
 /// ```text
 /// refraction bezel highlight dispersion
-/// melds(0|1) smooth  tint(r g b a)  shadow(dx dy blur  r g b a)
-/// then for each pane: x0 y0 x1 y1 radius
+/// melds(0|1) smooth  shadow(dx dy blur  r g b a)
+/// then for each pane: x0 y0 x1 y1 radius  tint(r g b a)
 /// ```
 ///
 /// in the coordinates of the layer, colors premultiplied. `convert_filter` skips the step, as
 /// it skips any convolution.
 pub(crate) fn backdrop_lens(backdrop_filter: &Filter) -> Option<vello_gpu::Lens> {
-    const HEADER: usize = 17;
+    const HEADER: usize = 13;
+    const PANE: usize = 9;
     let values = backdrop_filter
         .nodes()
         .iter()
@@ -87,11 +88,11 @@ pub(crate) fn backdrop_lens(backdrop_filter: &Filter) -> Option<vello_gpu::Lens>
             }
             _ => None,
         })?;
-    if values.len() < HEADER + 5 {
+    if values.len() < HEADER + PANE {
         return None;
     }
     let panes = values[HEADER..]
-        .chunks_exact(5)
+        .chunks_exact(PANE)
         .map(|pane| vello_gpu::Pane {
             rect: kurbo::Rect::new(
                 pane[0].into(),
@@ -100,6 +101,7 @@ pub(crate) fn backdrop_lens(backdrop_filter: &Filter) -> Option<vello_gpu::Lens>
                 pane[3].into(),
             ),
             radius: pane[4],
+            tint: [pane[5], pane[6], pane[7], pane[8]],
         })
         .collect();
     Some(vello_gpu::Lens {
@@ -110,10 +112,9 @@ pub(crate) fn backdrop_lens(backdrop_filter: &Filter) -> Option<vello_gpu::Lens>
         dispersion: values[3],
         meld: (values[4] != 0.0).then(|| vello_gpu::Meld {
             smooth: values[5],
-            tint: [values[6], values[7], values[8], values[9]],
-            shadow_offset: (values[10], values[11]),
-            shadow_blur: values[12],
-            shadow: [values[13], values[14], values[15], values[16]],
+            shadow_offset: (values[6], values[7]),
+            shadow_blur: values[8],
+            shadow: [values[9], values[10], values[11], values[12]],
         }),
     })
 }

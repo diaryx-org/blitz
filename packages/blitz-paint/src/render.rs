@@ -322,9 +322,20 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             let layout = *child.final_layout();
             let placed = self.node_transform(child, Affine::IDENTITY);
             let frame = create_css_rect(&child_styles, &layout, self.scale);
+            let rect = placed.transform_rect_bbox(frame.border_box);
+            // A pane scaled away to nothing is no pane.
+            if rect.width() < 0.5 || rect.height() < 0.5 {
+                continue;
+            }
+            let tint = child_styles
+                .get_background()
+                .background_color
+                .resolve_to_absolute(&child_styles.clone_color())
+                .as_srgb_color();
             panes.push(Pane {
-                rect: placed.transform_rect_bbox(frame.border_box),
+                rect,
                 radius: smallest_radius(&frame.border_radii) * placed.determinant().abs().sqrt(),
+                tint: premultiplied(tint),
             });
             first.get_or_insert(child);
             if panes.len() == glass::MAX_PANES {
@@ -347,15 +358,6 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             self.scale,
         );
         let current_color = first_styles.clone_color();
-        let premultiplied = |color: Color| {
-            let [r, g, b, a] = color.components;
-            [r * a, g * a, b * a, a]
-        };
-        let tint = first_styles
-            .get_background()
-            .background_color
-            .resolve_to_absolute(&current_color)
-            .as_srgb_color();
         // The widest outset shadow, as the one under the whole body.
         let shadow = first_styles
             .get_effects()
@@ -388,7 +390,6 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             &panes,
             Some(&Meld {
                 smooth,
-                tint: premultiplied(tint),
                 shadow_offset,
                 shadow_blur,
                 shadow: shadow_color,
@@ -843,6 +844,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         &[Pane {
                             rect: cx.frame.border_box,
                             radius: smallest_radius(&cx.frame.border_radii),
+                            tint: [0.0; 4],
                         }],
                         None,
                     ));
@@ -1760,6 +1762,12 @@ impl<'dom, 'a> std::ops::Deref for ElementCx<'dom, 'a> {
     fn deref(&self) -> &Self::Target {
         self.context
     }
+}
+
+/// A color with its alpha multiplied in.
+fn premultiplied(color: Color) -> [f32; 4] {
+    let [r, g, b, a] = color.components;
+    [r * a, g * a, b * a, a]
 }
 
 /// The smallest radius of any corner: what a pane of glass takes for all four.

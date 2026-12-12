@@ -118,15 +118,16 @@ With a `Meld` the panes are one body: their union, smoothed, so that a neck
 joins two that come within `smooth` of each other and the bevel and its
 light run round the whole (the polynomial smooth minimum of their distance
 fields, as the WebGL demos of merging glass do it). The pass then draws the
-body itself, since no path is its outline: its tint over the refracted
-backdrop, its edge by the distance field, and outside it only the shadow
+body itself, since no path is its outline: each pane's tint over the
+refracted backdrop, one running into the next as their shapes do, its edge
+by the distance field, and outside it only the shadow
 the body casts, over nothing, so that the backdrop there is left as it was
 when the result is drawn back over it. The layer's clip need only contain
 the body and its shadow. Without a `Meld` there is one pane, the clip is
 its outline, and the pass only bends what the clip shows.
 
 The lens is stored in records after the filter's own and its color matrix
-(`GpuLens`: two of parameters, then one for every two panes, relative to the
+(`GpuLens`: two of parameters, then three for every four panes, relative to the
 filtered region, so the shader needs no scene coordinates; at most 16
 panes), flagged in the header's bit 21, and `FilterPassPlan::init` runs a
 `LENS` pass (14) after the filter's other passes and before its color
