@@ -4,7 +4,7 @@
 //! Supports the vello, vello_cpu and vello_gpu anyrender backends.
 //!
 //! Usage: paint_bench <url> [width] [height] [scale] [iters] [backend]
-//!   backend: vello (default) | cpu | gpu
+//!   backend: vello (default) | cpu | gpu | gpu-cached (gpu with the glyph atlas)
 
 use anyrender::ImageRenderer as _;
 use anyrender::PaintScene as _;
@@ -205,7 +205,8 @@ async fn main() {
                 (encode, total - encode)
             });
         }
-        "gpu" | "vello_gpu" => {
+        "gpu" | "vello_gpu" | "gpu-cached" => {
+            let glyph_caching = backend == "gpu-cached";
             let context = wgpu_context::WGPUContext::new();
             let device_handle = wgpu_context::DeviceHandle::new_from_compatible_surface(
                 context.instance.clone(),
@@ -215,6 +216,11 @@ async fn main() {
             )
             .await
             .expect("Failed to create wgpu device");
+            let info = device_handle.adapter.get_info();
+            println!(
+                "adapter: {} ({:?}, {:?})",
+                info.name, info.device_type, info.backend
+            );
 
             let (mut renderer, mut resources) = vello_gpu::Renderer::new(
                 &device_handle.device,
@@ -266,7 +272,8 @@ async fn main() {
                     &mut texture_bindings,
                 );
                 let mut painter =
-                    VelloGpuScenePainter::new(&mut scene, image_manager, &device_handle);
+                    VelloGpuScenePainter::new(&mut scene, image_manager, &device_handle)
+                        .with_glyph_caching(glyph_caching);
                 painter.reset();
                 paint_scene(
                     &mut painter,
