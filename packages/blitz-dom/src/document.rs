@@ -2180,6 +2180,18 @@ impl BaseDocument {
             return false;
         };
         if Some(focus_node_id) == self.focus_node_id {
+            // Focused again where the focus already is: nothing changes, but a text
+            // input asks for its keyboard again. One a person put away (a phone's Done,
+            // a swipe) took the input method with it and left the focus, so a press on
+            // the field is how they ask for it back. Asking while it is up is refused
+            // by the window, and ignored.
+            if self.nodes[focus_node_id]
+                .element_data()
+                .and_then(|element| element.text_input_data())
+                .is_some()
+            {
+                self.shell_provider.set_ime_enabled(true);
+            }
             return false;
         }
         // A node that is not in the document cannot be focused
