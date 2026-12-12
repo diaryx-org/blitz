@@ -1,13 +1,21 @@
-# anyrender_vello_gpu 0.12.0, patched
+# anyrender_vello_gpu 0.12.1, patched
 
 The crate dioxus-native 0.8.0-alpha.4 takes for its default `vello-gpu`
 renderer, kept here beside the Blitz it draws. Until 0.11 it was
 `anyrender_vello_hybrid`, and the feature `vello-hybrid`; anyrender renamed
-both. It was vendored unmodified from crates.io on 2026-11-29
-(DioxusLabs/anyrender at 92d2a9ea, `crates/anyrender_vello_gpu`), and
+both. It was vendored unmodified from crates.io on 2026-11-29 (0.12.0,
+DioxusLabs/anyrender at 92d2a9ea, `crates/anyrender_vello_gpu`), and
 `anyrender_vello_hybrid` 0.11.0 before it on 2026-10-20; `git log -p --
 patches/anyrender_vello_gpu patches/anyrender_vello_hybrid` here is the
-patch.
+patch. It moved to 0.12.1 (at 5d59eaea: anti-aliasing off for a pattern's
+clip, anyrender 0.15.1) on 2026-12-12.
+
+**Its version must be the newest crates.io has that the apps' requirement
+(`0.12`) allows.** Cargo takes a `[patch]` only when the lock file's version
+is the patch's: while this was 0.12.0 and crates.io had 0.12.1, flower,
+Diaryx and kdbx each locked the published 0.12.1 and built none of what is
+below, with one warning that the patch was unused. When anyrender publishes
+again, move this again, and the same for the other crates here.
 
 Consumers take it with `[patch.crates-io]` in their root manifest, from this
 repository's branch the rest of their Blitz comes from, `{ git =
