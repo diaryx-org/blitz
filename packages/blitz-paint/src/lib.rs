@@ -13,6 +13,8 @@ mod kurbo_css;
 mod layers;
 mod render;
 mod sizing;
+#[cfg(feature = "svg-raster-cache")]
+mod svg_cache;
 mod text;
 mod text_decorations;
 
@@ -60,6 +62,9 @@ pub fn paint_scene(
     let mut custom_widget_scenes: CustomWidgetSceneMap = HashMap::new();
     #[cfg(feature = "custom-widget")]
     build_custom_widget_scenes(&mut custom_widget_scenes, doc, scene, scale);
+
+    #[cfg(feature = "svg-raster-cache")]
+    svg_cache::begin_paint();
 
     let generator = BlitzDomPainter::new(
         doc,

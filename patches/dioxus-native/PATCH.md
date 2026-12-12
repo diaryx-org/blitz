@@ -57,6 +57,16 @@ blitz-shell already did. Every window's `VirtualDom` runs on the event
 loop's thread, so state shared between windows can live in a
 `thread_local`.
 
+## The SVG cache, with `vello-gpu`
+
+The `vello-gpu` feature turns on blitz-paint's `svg-raster-cache` (FORK.md):
+an SVG image's pixels kept from frame to frame, which the renderer that
+rasterizes paths on the CPU needs and classic vello does not. `Cargo.toml`,
+marked `PATCH(diaryx)`. It needs this fork's blitz-paint; the published
+0.3.0-beta.6 has no such feature. An app that builds the renderer itself and
+not through this feature (flower's `vello-gpu`) turns blitz-paint's on
+itself.
+
 ## When it goes
 
 When dioxus-native can open a window from a running app (upstream

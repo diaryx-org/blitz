@@ -133,9 +133,11 @@ vello-cpu-softbuffer = [
     "vello-cpu-base",
     "anyrender_vello_cpu/softbuffer_window_renderer",
 ]
+# PATCH(diaryx): with blitz-paint's cache of an SVG image's pixels (PATCH.md).
 vello-gpu = [
     "dep:anyrender_vello_gpu",
     "dep:wgpu_context",
+    "blitz-paint/svg-raster-cache",
 ]
 woff = ["blitz-dom/woff"]
 writing-mode = [

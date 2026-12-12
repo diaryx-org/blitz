@@ -132,6 +132,8 @@ None of this makes up for paths that are not glyphs: flower's pages are
 SVG pictures whose glyphs are outlines, some 1900 `fill_path` a frame,
 which vello_gpu rasterizes on the CPU each frame (about 13 ms of a 15 ms
 frame there, 2026-12-12, where classic vello's whole frame is 6.4 ms).
+`blitz-paint` keeps such a picture's pixels instead (`svg-raster-cache`,
+FORK.md).
 
 ## What it does not do
 
