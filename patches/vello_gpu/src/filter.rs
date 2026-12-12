@@ -426,6 +426,9 @@ pub struct Pane {
     pub rect: vello_common::kurbo::Rect,
     /// The radius of its corners.
     pub radius: f32,
+    /// The pane's own color over what shows through it, premultiplied. Drawn by a lens
+    /// that melds, where one pane's tint runs into the next's as their shapes do.
+    pub tint: [f32; 4],
 }
 
 /// PATCH(diaryx): what makes one body of a [`Lens`]'s panes.
@@ -439,8 +442,6 @@ pub struct Pane {
 pub struct Meld {
     /// How near two panes join.
     pub smooth: f32,
-    /// The glass's own color over what shows through it, premultiplied.
-    pub tint: [f32; 4],
     /// Where the body's shadow falls from it.
     pub shadow_offset: (f32, f32),
     /// How far the shadow fades out.
@@ -470,6 +471,7 @@ impl Lens {
                 .map(|pane| Pane {
                     rect: transform.transform_rect_bbox(pane.rect),
                     radius: pane.radius * scale,
+                    tint: pane.tint,
                 })
                 .collect(),
             bezel: self.bezel * scale,
@@ -493,12 +495,12 @@ impl Lens {
 /// ```text
 /// 0  bezel       refraction  highlight  dispersion
 /// 1  smooth      panes       shadow dx  shadow dy
-/// 2  tint
 /// 3  shadow color
 /// 4  shadow blur melds(0|1)
 /// 8  the first pane: x0 y0 x1 y1
 /// 9  its radius
-/// 10 the second pane, and so on
+/// 10 its tint
+/// 11 the second pane, and so on
 /// ```
 ///
 /// Keep in sync with `apply_lens` in `filter.wesl`!
@@ -520,7 +522,6 @@ impl GpuLens {
         let panes = &lens.panes[..lens.panes.len().min(Lens::MAX_PANES)];
         let meld = lens.meld.unwrap_or(Meld {
             smooth: 0.0,
-            tint: [0.0; 4],
             shadow_offset: (0.0, 0.0),
             shadow_blur: 0.0,
             shadow: [0.0; 4],
@@ -534,7 +535,7 @@ impl GpuLens {
                 meld.shadow_offset.0,
                 meld.shadow_offset.1,
             ],
-            meld.tint,
+            [0.0; 4],
             meld.shadow,
             [meld.shadow_blur, melds, 0.0, 0.0],
         ];
@@ -547,6 +548,7 @@ impl GpuLens {
                 (pane.rect.y1 - oy) as f32,
             ]);
             texels.push([pane.radius, 0.0, 0.0, 0.0]);
+            texels.push(pane.tint);
         }
         // Whole records.
         let per_record = FILTER_SIZE_BYTES / BYTES_PER_TEXEL;
@@ -1432,6 +1434,7 @@ mod tests {
             panes: alloc::vec![Pane {
                 rect: vello_common::kurbo::Rect::new(10.0, 20.0, 110.0, 60.0),
                 radius: 20.0,
+                tint: [0.0; 4],
             }],
             bezel: 12.0,
             refraction: 16.0,
@@ -1458,7 +1461,7 @@ mod tests {
 
         assert!(prepared.data.has_lens() && prepared.data.has_color_matrix());
         // The blur's own record, the matrix's two, then the lens's: its header's two and one
-        // of panes.
+        // of its pane.
         assert_eq!(context.filters.len(), 6);
         let stored = texels(&context.filters[3..]);
         assert_eq!(stored[0], [12.0, 16.0, 0.5, 0.1]);
@@ -1475,28 +1478,29 @@ mod tests {
             Pane {
                 rect: vello_common::kurbo::Rect::new(120.0, 20.0, 160.0, 60.0),
                 radius: 20.0,
+                tint: [0.0; 4],
             },
             Pane {
                 rect: vello_common::kurbo::Rect::new(170.0, 20.0, 210.0, 60.0),
                 radius: 8.0,
+                tint: [0.4; 4],
             },
         ]);
         lens.meld = Some(Meld {
             smooth: 9.0,
-            tint: [0.4, 0.4, 0.4, 0.4],
             shadow_offset: (0.0, 6.0),
             shadow_blur: 18.0,
             shadow: [0.0, 0.0, 0.0, 0.2],
         });
         let stored = GpuLens::new(&lens, (0, 0)).0;
-        // The header's two records, and two of panes: three panes of two texels each.
-        assert_eq!(stored.len(), 4);
+        // The header's two records, and three of panes: three panes of three texels each.
+        assert_eq!(stored.len(), 5);
         let stored = texels(&stored);
         assert_eq!(stored[1], [9.0, 3.0, 0.0, 6.0]);
-        assert_eq!(stored[2], [0.4; 4]);
         assert_eq!((stored[4][0], stored[4][1]), (18.0, 1.0));
-        assert_eq!(stored[12], [170.0, 20.0, 210.0, 60.0]);
-        assert_eq!(stored[13][0], 8.0);
+        assert_eq!(stored[14], [170.0, 20.0, 210.0, 60.0]);
+        assert_eq!(stored[15][0], 8.0);
+        assert_eq!(stored[16], [0.4; 4]);
     }
 
     #[test]
@@ -1505,7 +1509,7 @@ mod tests {
         lens.panes = alloc::vec![lens.panes[0]; Lens::MAX_PANES + 5];
         let stored = GpuLens::new(&lens, (0, 0)).0;
         assert_eq!(texels(&stored)[1][1], Lens::MAX_PANES as f32);
-        assert_eq!(stored.len(), 2 + Lens::MAX_PANES / 2);
+        assert_eq!(stored.len(), 2 + Lens::MAX_PANES * 3 / 4);
     }
 
     #[test]
@@ -1553,7 +1557,6 @@ mod tests {
         let mut lens = lens();
         lens.meld = Some(Meld {
             smooth: 9.0,
-            tint: [0.4; 4],
             shadow_offset: (1.0, 6.0),
             shadow_blur: 18.0,
             shadow: [0.0, 0.0, 0.0, 0.2],

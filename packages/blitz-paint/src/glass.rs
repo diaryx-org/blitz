@@ -23,10 +23,11 @@
 //! border boxes, wherever they are laid out and transformed to, joined where they come
 //! within the given length of each other, as drops of water join: a neck grows between two
 //! that near, and they are one outline once they touch. The glass is the first
-//! child's: its `--blitz-glass`, its `backdrop-filter`, its background color as the glass's
-//! tint and the widest of its outset box shadows as the shadow under the whole body. The
-//! children then draw no box of their own (no background, border, shadow or backdrop), only
-//! what is in them. A renderer that draws no glass draws each child as it is styled, so the
+//! child's: its `--blitz-glass`, its `backdrop-filter` and the widest of its outset box
+//! shadows as the shadow under the whole body. Each child's background color is the tint of
+//! its own part of the body, one running into the next where they join, so a pane lit while
+//! it is pressed is lit alone. The children then draw no box of their own (no background,
+//! border, shadow or backdrop), only what is in them. A renderer that draws no glass draws each child as it is styled, so the
 //! same stylesheet gives separate panes there. At most [`MAX_PANES`] children are joined.
 //!
 //! Custom properties are inherited, so one a parent holds the same is taken as inherited,
@@ -69,16 +70,18 @@ pub(crate) struct Glass {
     dispersion: f64,
 }
 
-/// One pane: a rounded rectangle in the coordinates of the layer the glass is pushed with.
+/// One pane: a rounded rectangle in the coordinates of the layer the glass is pushed with,
+/// and its tint over what shows through it, premultiplied. Only glass that melds draws the
+/// tint: a pane alone draws its own background.
 pub(crate) struct Pane {
     pub(crate) rect: Rect,
     pub(crate) radius: f64,
+    pub(crate) tint: [f32; 4],
 }
 
 /// What joins a group's panes into one body, in device pixels; colors premultiplied.
 pub(crate) struct Meld {
     pub(crate) smooth: f64,
-    pub(crate) tint: [f32; 4],
     pub(crate) shadow_offset: Vec2,
     pub(crate) shadow_blur: f64,
     pub(crate) shadow: [f32; 4],
@@ -103,8 +106,8 @@ impl Glass {
     ///
     /// ```text
     /// refraction bezel highlight dispersion
-    /// melds(0|1) smooth  tint(r g b a)  shadow(dx dy blur  r g b a)
-    /// then for each pane: x0 y0 x1 y1 radius
+    /// melds(0|1) smooth  shadow(dx dy blur  r g b a)
+    /// then for each pane: x0 y0 x1 y1 radius  tint(r g b a)
     /// ```
     ///
     /// Keep in step with `backdrop_lens` in anyrender_vello_gpu.
@@ -118,7 +121,6 @@ impl Glass {
         match meld {
             Some(meld) => {
                 values.extend([1.0, meld.smooth as f32]);
-                values.extend(meld.tint);
                 values.extend([
                     meld.shadow_offset.x as f32,
                     meld.shadow_offset.y as f32,
@@ -126,7 +128,7 @@ impl Glass {
                 ]);
                 values.extend(meld.shadow);
             }
-            None => values.extend([0.0; 13]),
+            None => values.extend([0.0; 9]),
         }
         for pane in panes.iter().take(MAX_PANES) {
             values.extend([
@@ -136,6 +138,7 @@ impl Glass {
                 pane.rect.y1 as f32,
                 pane.radius as f32,
             ]);
+            values.extend(pane.tint);
         }
         FilterEffect::ConvolveMatrix(ConvolutionKernel {
             columns: 0,

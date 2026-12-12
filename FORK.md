@@ -327,9 +327,10 @@ it toward the middle as a convex rim refracts, and catches a light.
 `--blitz-glass-group: <length>` on an element makes one body of glass of
 its children: panes that come within that length of each other join, a
 neck growing between them as between two drops, wherever they are laid out
-or transformed to. The glass, its tint and the shadow under the body are
-the first child's, and the children draw no box of their own, so the same
-stylesheet gives separate panes in a browser. `vello-gpu` draws it, as one
+or transformed to. The glass and the shadow under the body are the first
+child's; each child's background color tints its own part of the body, so
+one lit while it is pressed is lit alone. The children draw no box of their
+own, so the same stylesheet gives separate panes in a browser. `vello-gpu` draws it, as one
 more filter pass over the backdrop (`patches/vello_gpu/PATCH.md`); classic
 `vello` draws neither backdrop nor glass. `anyrender_vello_gpu` also gains
 `VelloGpuImageRenderer`, the same drawing into an image with no window.
