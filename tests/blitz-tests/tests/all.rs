@@ -31,6 +31,7 @@ mod event_queue;
 mod fixed_viewport_scroll;
 mod flex_br;
 mod flex_grid_order;
+mod flush_dropped_nodes;
 mod focus_redraw;
 mod focus_within;
 mod focusability_updates;
