@@ -37,9 +37,10 @@ use std::{
     cell::{Ref, RefCell, RefMut},
     fmt::Display,
     future::Future,
+    ops::{Deref, DerefMut},
     path::PathBuf,
     pin::Pin,
-    rc::Rc,
+    rc::{Rc, Weak},
 };
 
 use crate::NodeId;
@@ -151,9 +152,18 @@ impl HtmlEventConverter for NativeConverter {
     }
 }
 
+/// An element of a document, as an `onmounted` event hands it out.
+///
+/// PATCH(diaryx): the handle holds its document weakly. An app may keep a handle for as long
+/// as it likes (in a signal, a task, a thread-local shared between windows), and a strong
+/// handle kept the whole document alive with it, and through the document's shell provider,
+/// its window: a closed window stayed on screen, drawn no more, until the handle went. Now
+/// the document goes with its window, and a handle kept past that finds nothing:
+/// [`try_doc`](Self::try_doc) is `None`, the [`RenderedElementBacking`] methods fail as for a
+/// node that does not exist, and [`doc`](Self::doc) and the other accessors panic.
 #[derive(Clone)]
 pub struct NodeHandle {
-    pub(crate) doc: Rc<RefCell<BaseDocument>>,
+    pub(crate) doc: Weak<RefCell<BaseDocument>>,
     pub(crate) node_id: NodeId,
 }
 
@@ -162,31 +172,53 @@ impl NodeHandle {
         self.node_id
     }
 
-    pub fn doc(&self) -> Ref<'_, BaseDocument> {
-        self.doc.borrow()
+    /// Whether the document this element belongs to is still open.
+    pub fn is_connected(&self) -> bool {
+        self.doc.strong_count() > 0
     }
 
-    /// Returns `None` if the document is currently mutably borrowed.
+    fn live_doc(&self) -> Rc<RefCell<BaseDocument>> {
+        self.doc
+            .upgrade()
+            .expect("the document this element belongs to has closed")
+    }
+
+    /// Panics if the document has closed or is mutably borrowed.
+    pub fn doc(&self) -> DocRef {
+        Held::new(self.live_doc(), |doc| doc.borrow())
+    }
+
+    /// Returns `None` if the document has closed or is currently mutably borrowed.
     /// Use this from background tasks to avoid panicking during event handling.
-    pub fn try_doc(&self) -> Option<Ref<'_, BaseDocument>> {
-        self.doc.try_borrow().ok()
+    pub fn try_doc(&self) -> Option<DocRef> {
+        Held::try_new(self.doc.upgrade()?, |doc| doc.try_borrow().ok())
     }
 
-    pub fn doc_mut(&self) -> RefMut<'_, BaseDocument> {
-        self.doc.borrow_mut()
+    /// Panics if the document has closed or is borrowed.
+    pub fn doc_mut(&self) -> DocRefMut {
+        Held::new(self.live_doc(), |doc| doc.borrow_mut())
     }
 
-    pub fn node(&self) -> Ref<'_, Node> {
-        Ref::map(self.doc.borrow(), |doc| {
-            doc.get_node(self.node_id)
-                .expect("Node does not exist in the Document")
+    /// Returns `None` if the document has closed or is currently borrowed.
+    pub fn try_doc_mut(&self) -> Option<DocRefMut> {
+        Held::try_new(self.doc.upgrade()?, |doc| doc.try_borrow_mut().ok())
+    }
+
+    pub fn node(&self) -> NodeRef {
+        Held::new(self.live_doc(), |doc| {
+            Ref::map(doc.borrow(), |doc| {
+                doc.get_node(self.node_id)
+                    .expect("Node does not exist in the Document")
+            })
         })
     }
 
-    pub fn node_mut(&self) -> RefMut<'_, Node> {
-        RefMut::map(self.doc.borrow_mut(), |doc| {
-            doc.get_node_mut(self.node_id)
-                .expect("Node does not exist in the Document")
+    pub fn node_mut(&self) -> NodeRefMut {
+        Held::new(self.live_doc(), |doc| {
+            RefMut::map(doc.borrow_mut(), |doc| {
+                doc.get_node_mut(self.node_id)
+                    .expect("Node does not exist in the Document")
+            })
         })
     }
 
@@ -194,18 +226,27 @@ impl NodeHandle {
     /// until the pointer is released or cancelled. Returns `false` if the node is not in
     /// the document.
     pub fn set_pointer_capture(&self, pointer_id: BlitzPointerId) -> bool {
-        self.doc_mut().set_pointer_capture(self.node_id, pointer_id)
+        let Some(doc) = self.doc.upgrade() else {
+            return false;
+        };
+        doc.borrow_mut()
+            .set_pointer_capture(self.node_id, pointer_id)
     }
 
     /// Stop capturing the given pointer, returning whether this node had captured it
     pub fn release_pointer_capture(&self, pointer_id: BlitzPointerId) -> bool {
-        self.doc_mut()
+        let Some(doc) = self.doc.upgrade() else {
+            return false;
+        };
+        doc.borrow_mut()
             .release_pointer_capture(pointer_id, Some(self.node_id))
     }
 
     /// Whether this node has captured the given pointer
     pub fn has_pointer_capture(&self, pointer_id: BlitzPointerId) -> bool {
-        self.doc().has_pointer_capture(self.node_id, pointer_id)
+        self.doc
+            .upgrade()
+            .is_some_and(|doc| doc.borrow().has_pointer_capture(self.node_id, pointer_id))
     }
 
     fn node_not_exist_err<T>(&self) -> Pin<Box<dyn Future<Output = MountedResult<T>>>> {
@@ -227,6 +268,70 @@ impl NodeHandle {
             return self.node_not_exist_err();
         }
         Box::pin(async { Ok(()) })
+    }
+}
+
+/// A borrow of what a [`NodeHandle`] refers to, which keeps the element's document open for as
+/// long as it is held (a [`NodeHandle`] itself does not). Dereferences to the document or the
+/// node.
+pub struct Held<B> {
+    // Declared before `_doc`, so dropped before it: `borrow` borrows the `RefCell` that `_doc`
+    // keeps alive.
+    borrow: B,
+    _doc: Rc<RefCell<BaseDocument>>,
+}
+
+/// The document a [`NodeHandle`] belongs to, borrowed.
+pub type DocRef = Held<Ref<'static, BaseDocument>>;
+/// The document a [`NodeHandle`] belongs to, borrowed mutably.
+pub type DocRefMut = Held<RefMut<'static, BaseDocument>>;
+/// The node a [`NodeHandle`] refers to, borrowed.
+pub type NodeRef = Held<Ref<'static, Node>>;
+/// The node a [`NodeHandle`] refers to, borrowed mutably.
+pub type NodeRefMut = Held<RefMut<'static, Node>>;
+
+impl<B> Held<B> {
+    fn try_new(
+        doc: Rc<RefCell<BaseDocument>>,
+        borrow: impl FnOnce(&'static RefCell<BaseDocument>) -> Option<B>,
+    ) -> Option<Self> {
+        // SAFETY: the `RefCell` lives in the allocation `doc` points to, which neither moves
+        // nor is freed while `doc` is held. `Held` holds `doc`, and drops it only after
+        // `borrow` (fields drop in the order declared). The `'static` borrow never leaves
+        // `Held`: its field is private, and `Deref` lends it for as long as `&self` only.
+        let cell: &'static RefCell<BaseDocument> = unsafe { &*Rc::as_ptr(&doc) };
+        Some(Self {
+            borrow: borrow(cell)?,
+            _doc: doc,
+        })
+    }
+
+    fn new(
+        doc: Rc<RefCell<BaseDocument>>,
+        borrow: impl FnOnce(&'static RefCell<BaseDocument>) -> B,
+    ) -> Self {
+        let held = Self::try_new(doc, |cell| Some(borrow(cell)));
+        held.expect("a borrow that cannot fail")
+    }
+}
+
+impl<T: ?Sized> Deref for Held<Ref<'static, T>> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.borrow
+    }
+}
+
+impl<T: ?Sized> Deref for Held<RefMut<'static, T>> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.borrow
+    }
+}
+
+impl<T: ?Sized> DerefMut for Held<RefMut<'static, T>> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.borrow
     }
 }
 
@@ -254,8 +359,11 @@ impl RenderedElementBacking for NodeHandle {
     }
 
     fn get_scroll_offset(&self) -> Pin<Box<dyn Future<Output = MountedResult<PixelsVector2D>>>> {
-        let Some(scroll_offset) = self
-            .doc()
+        let Some(doc) = self.doc.upgrade() else {
+            return self.node_not_exist_err();
+        };
+        let Some(scroll_offset) = doc
+            .borrow()
             .get_node(self.node_id)
             .map(|node| *node.scroll_offset())
         else {
@@ -265,7 +373,10 @@ impl RenderedElementBacking for NodeHandle {
     }
 
     fn get_scroll_size(&self) -> Pin<Box<dyn Future<Output = MountedResult<PixelsSize>>>> {
-        let doc = self.doc();
+        let Some(doc) = self.doc.upgrade() else {
+            return self.node_not_exist_err();
+        };
+        let doc = doc.borrow();
         let Some(node) = doc.get_node(self.node_id) else {
             drop(doc);
             return self.node_not_exist_err();
@@ -276,7 +387,10 @@ impl RenderedElementBacking for NodeHandle {
     }
 
     fn get_client_rect(&self) -> Pin<Box<dyn Future<Output = MountedResult<PixelsRect>>>> {
-        let Some(bounding_rect) = self.doc_mut().get_client_bounding_rect(self.node_id) else {
+        let Some(doc) = self.doc.upgrade() else {
+            return self.node_not_exist_err();
+        };
+        let Some(bounding_rect) = doc.borrow_mut().get_client_bounding_rect(self.node_id) else {
             return self.node_not_exist_err();
         };
         let pixels_rect = PixelsRect::new(
@@ -293,7 +407,10 @@ impl RenderedElementBacking for NodeHandle {
         options: ScrollToOptions,
     ) -> Pin<Box<dyn Future<Output = MountedResult<()>>>> {
         let node_id = self.node_id;
-        let mut doc = self.doc_mut();
+        let Some(doc) = self.doc.upgrade() else {
+            return self.node_not_exist_err();
+        };
+        let mut doc = doc.borrow_mut();
         if doc.get_node(node_id).is_none() {
             drop(doc);
             return self.node_not_exist_err();
@@ -328,7 +445,10 @@ impl RenderedElementBacking for NodeHandle {
         behavior: ScrollBehavior,
     ) -> Pin<Box<dyn Future<Output = MountedResult<()>>>> {
         let node_id = self.node_id;
-        let mut doc = self.doc_mut();
+        let Some(doc) = self.doc.upgrade() else {
+            return self.node_not_exist_err();
+        };
+        let mut doc = doc.borrow_mut();
         if doc.get_node(node_id).is_none() {
             drop(doc);
             return self.node_not_exist_err();
@@ -348,7 +468,10 @@ impl RenderedElementBacking for NodeHandle {
     }
 
     fn set_focus(&self, focus: bool) -> Pin<Box<dyn Future<Output = MountedResult<()>>>> {
-        let mut doc = self.doc_mut();
+        let Some(doc) = self.doc.upgrade() else {
+            return self.node_not_exist_err();
+        };
+        let mut doc = doc.borrow_mut();
         if focus {
             // TODO: queue focus events somehow
             doc.set_focus_to(self.node_id);
@@ -373,7 +496,11 @@ impl RenderedElementBacking for NodeHandle {
         pointer_id: i32,
     ) -> Pin<Box<dyn Future<Output = MountedResult<()>>>> {
         self.pointer_capture_op(pointer_id, |id| {
-            if self.doc().get_node(self.node_id).is_none() {
+            if self
+                .doc
+                .upgrade()
+                .is_none_or(|doc| doc.borrow().get_node(self.node_id).is_none())
+            {
                 return false;
             }
             // Releasing a pointer that this node has not captured does nothing, as on the web
