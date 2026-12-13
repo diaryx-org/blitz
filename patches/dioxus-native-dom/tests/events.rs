@@ -4,6 +4,8 @@ mod drag_and_drop;
 mod event_queue;
 #[path = "events/native_wheel_data.rs"]
 mod native_wheel_data;
+#[path = "events/node_handle_lifetime.rs"]
+mod node_handle_lifetime;
 #[path = "events/pointer_capture.rs"]
 mod pointer_capture;
 #[path = "events/resize.rs"]

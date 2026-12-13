@@ -26,6 +26,12 @@ A page could not use `<input type=file>`. Blitz's own input chose files
 `HasFileData::files` here was `vec![]` in any case: `onchange` never fired,
 and an `oninput` that did had no files. `oncancel` was `unimplemented!()`.
 
+And a mounted element's handle (`NodeHandle`, the `onmounted` event's data) held its
+whole document strongly, and the document holds its window (through the shell
+provider). An app that kept a handle past its window, as Diaryx did in a
+thread-local its windows share, kept the closed window on screen, drawn no
+more, until the handle went.
+
 ## What the patch does
 
 - `src/dioxus_document.rs`: Blitz's `input` and `change` become Dioxus's
@@ -41,3 +47,11 @@ and an `oninput` that did had no files. `oncancel` was `unimplemented!()`.
   The `Bytes` Dioxus reads a file into is blitz-traits' (`net::Bytes`), as
   upstream takes it since 0.8.0-alpha.4, so the manifest is the published
   one.
+- `src/events.rs`: `NodeHandle` holds its document weakly. `doc`,
+  `doc_mut`, `node` and `node_mut` hand out guards (`DocRef`, `DocRefMut`,
+  `NodeRef`, `NodeRefMut`) that keep the document for as long as they are
+  held and dereference as the `Ref`s did; `try_doc`, and the new
+  `try_doc_mut`, are `None` once the document has gone, and the others
+  panic then; `is_connected` says which. The element methods
+  (`RenderedElementBacking`: `get_client_rect`, `scroll_to`, `set_focus`, …)
+  fail as for a node that does not exist (`tests/events/node_handle_lifetime.rs`).

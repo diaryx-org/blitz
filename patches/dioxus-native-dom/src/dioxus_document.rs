@@ -190,7 +190,7 @@ impl DioxusDocument {
             if self.inner.borrow().get_node(node_id).is_some() {
                 let event = Event::new(
                     Rc::new(PlatformEventData::new(Box::new(NodeHandle {
-                        doc: Rc::clone(&self.inner),
+                        doc: Rc::downgrade(&self.inner),
                         node_id,
                     }))) as Rc<dyn Any>,
                     false,
