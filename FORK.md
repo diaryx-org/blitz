@@ -178,6 +178,19 @@ Events and layout, found by diaryx-org/unit's gallery:
   shortcut, where there is no file input to press:
   `blitz_shell::choose_files(&window, request).await`, with a file input's
   defaults.
+- An app's Open and Save on the desktop (Linux and the BSDs, macOS,
+  Windows), answered with paths: `blitz_shell::choose_paths(&window,
+  request)` for files or a folder where they are, and
+  `blitz_shell::choose_save_path(&window, SaveRequest { .. })` for where to
+  write one (the portal's SaveFile, then zenity, then kdialog; NSSavePanel;
+  IFileSaveDialog). Each is `Ok(None)` for a cancel and `NoPicker`, saying
+  why, where there was no picker to ask; `FileRequest` takes a `title` and
+  a `filter_label` for them. So an app on Blitz needs no file dialog crate
+  of its own: rfd reaches the portal by dlopening libdbus, and answered
+  nothing where that library was not on a binary's path. File ▸ Open, Save
+  and Insert ▸ Image in flower, Diaryx's library, import and photo pickers,
+  and kdbx's Save Attachment are these; run in flower on Linux against
+  xdg-desktop-portal-gtk, and type-checked for macOS and Windows.
 - On the web, with Blitz drawing into a canvas, a file input's picker is
   the browser's own: the page is given a hidden `<input type=file>` of its
   own with the input's `accept`, `multiple` and `webkitdirectory`, clicked
