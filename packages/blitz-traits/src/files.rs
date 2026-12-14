@@ -197,6 +197,12 @@ pub struct FileRequest {
     /// Where the picker opens: an app's own (beside the document open);
     /// else, as for a file input, the folder the last file came from.
     pub folder: Option<std::path::PathBuf>,
+    /// The picker's title, for a picker an app opens from code (a menu's
+    /// Open…); else the platform's own for what is chosen ("Choose a File").
+    pub title: Option<String>,
+    /// What the filter of `accept`'s types is called ("Documents"); else
+    /// [`Self::filter_name`]'s own name for them.
+    pub filter_label: Option<String>,
 }
 
 impl FileRequest {
@@ -206,7 +212,7 @@ impl FileRequest {
             multiple,
             directory,
             accept: accept.map(Accept::parse).unwrap_or_default(),
-            folder: None,
+            ..FileRequest::default()
         }
     }
 
@@ -232,9 +238,13 @@ impl FileRequest {
         out
     }
 
-    /// A name for the filter, as a picker shows it: "Images" for `image/*`,
-    /// else the extensions it offers.
+    /// A name for the filter, as a picker shows it: [`Self::filter_label`]
+    /// where the app gave one, "Images" for `image/*`, else the extensions
+    /// it offers.
     pub fn filter_name(&self) -> String {
+        if let Some(label) = &self.filter_label {
+            return label.clone();
+        }
         if let [Accept::Group(g)] = self.accept.as_slice() {
             return match g.as_str() {
                 "image" => "Images".into(),
@@ -265,6 +275,35 @@ impl FileRequest {
                 .accept
                 .iter()
                 .any(|a| a.accepts(&file.name, file.content_type.as_deref()))
+    }
+}
+
+/// What an app asks the system's save dialog for: where to write a file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SaveRequest {
+    /// The name the dialog suggests (`Untitled.md`).
+    pub name: String,
+    /// Where the dialog opens; else the folder the last file was chosen
+    /// from or saved to.
+    pub folder: Option<PathBuf>,
+    /// The dialog's title; else the platform's own ("Save").
+    pub title: Option<String>,
+    /// The types the file may be saved as, as a file input's `accept`.
+    /// Empty: any.
+    pub accept: Vec<Accept>,
+    /// What the filter of `accept`'s types is called ("Markdown").
+    pub filter_label: Option<String>,
+}
+
+impl SaveRequest {
+    /// `accept` and its label as an open request's, for its extensions and
+    /// [`FileRequest::filter_name`].
+    pub fn types(&self) -> FileRequest {
+        FileRequest {
+            accept: self.accept.clone(),
+            filter_label: self.filter_label.clone(),
+            ..FileRequest::default()
+        }
     }
 }
 

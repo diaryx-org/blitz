@@ -1,6 +1,7 @@
-//! PATCH(diaryx): Linux's (and the BSDs') picker for a file input: the
-//! desktop's own, GNOME's, KDE's or whichever the desktop runs, through the
-//! XDG desktop portal's FileChooser
+//! PATCH(diaryx): Linux's (and the BSDs') pickers, for a file input and for
+//! an app's Open and Save (`choose_paths`, `choose_save_path`): the
+//! desktop's own, GNOME's, KDE's or whichever the desktop runs, through
+//! the XDG desktop portal's FileChooser, its OpenFile and SaveFile
 //! (<https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileChooser.html>),
 //! spoken to over D-Bus by `dbus.rs`. It is the one a sandboxed app (a
 //! Flatpak, a Snap) may use at all.
@@ -12,7 +13,7 @@
 //!   xdg-foreign, which winit does not do, so the picker is not attached
 //!   there.
 //! - **No portal** (a bare window manager): `zenity`, else `kdialog`, if
-//!   one is installed; else the input hears a cancel.
+//!   one is installed; else the input hears a cancel, and an app why.
 
 use std::io;
 use std::path::PathBuf;
@@ -20,24 +21,79 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use blitz_traits::files::{Accept, FileRequest};
+use blitz_traits::files::{Accept, FileRequest, SaveRequest};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
 use super::dbus::{Bus, Call, METHOD_RETURN, SIGNAL, Value};
 
-pub(super) fn pick(window: &Arc<dyn Window>, request: FileRequest, answer: super::Answer) -> bool {
+pub(super) fn open(
+    window: &Arc<dyn Window>,
+    request: FileRequest,
+    answer: super::PathsAnswer<Vec<PathBuf>>,
+) -> bool {
     let parent = parent_window(&**window);
     let folder = request.folder.clone().or_else(super::last_folder);
-    let directory = request.directory;
     super::on_thread(
-        directory,
-        move || match portal(&parent, &request, folder.as_ref()) {
-            Ok(answer) => answer,
-            Err(_) => fallback(&request, folder.as_ref()),
+        move || match portal(&parent, &Ask::Open(&request), folder.as_ref()) {
+            Ok(answer) => Ok(answer),
+            Err(e) => fallback(&Ask::Open(&request), folder.as_ref(), e),
         },
         answer,
     )
+}
+
+pub(super) fn save(
+    window: &Arc<dyn Window>,
+    request: SaveRequest,
+    answer: super::PathsAnswer<PathBuf>,
+) -> bool {
+    let parent = parent_window(&**window);
+    let folder = request.folder.clone().or_else(super::last_folder);
+    let first = |paths: Option<Vec<PathBuf>>| paths.and_then(|p| p.into_iter().next());
+    super::on_thread(
+        move || match portal(&parent, &Ask::Save(&request), folder.as_ref()) {
+            Ok(answer) => Ok(first(answer)),
+            Err(e) => fallback(&Ask::Save(&request), folder.as_ref(), e).map(first),
+        },
+        answer,
+    )
+}
+
+/// What the picker is asked for: files (or a folder) to open, or where to
+/// save one.
+enum Ask<'a> {
+    Open(&'a FileRequest),
+    Save(&'a SaveRequest),
+}
+
+impl Ask<'_> {
+    /// The request whose types the picker filters by.
+    fn types(&self) -> FileRequest {
+        match self {
+            Ask::Open(r) => (*r).clone(),
+            Ask::Save(r) => r.types(),
+        }
+    }
+
+    fn directory(&self) -> bool {
+        matches!(self, Ask::Open(r) if r.directory)
+    }
+
+    fn multiple(&self) -> bool {
+        matches!(self, Ask::Open(r) if r.multiple && !r.directory)
+    }
+
+    /// What the picker's title says: the app's, else one for what it asks.
+    fn title(&self) -> String {
+        let (own, default) = match self {
+            Ask::Open(r) if r.directory => (&r.title, "Choose a Folder"),
+            Ask::Open(r) if r.multiple => (&r.title, "Choose Files"),
+            Ask::Open(r) => (&r.title, "Choose a File"),
+            Ask::Save(r) => (&r.title, "Save"),
+        };
+        own.clone().unwrap_or_else(|| default.into())
+    }
 }
 
 /// The portal's name for the window the picker belongs to.
@@ -49,17 +105,6 @@ fn parent_window(window: &dyn Window) -> String {
         RawWindowHandle::Xlib(h) => format!("x11:{:x}", h.window),
         RawWindowHandle::Xcb(h) => format!("x11:{:x}", h.window.get()),
         _ => String::new(),
-    }
-}
-
-/// What the picker's title says.
-fn title(request: &FileRequest) -> &'static str {
-    if request.directory {
-        "Choose a Folder"
-    } else if request.multiple {
-        "Choose Files"
-    } else {
-        "Choose a File"
     }
 }
 
@@ -102,13 +147,9 @@ fn globs(ext: &str) -> Vec<String> {
     }
 }
 
-/// Ask the portal. `Ok(None)` for a cancel; an error where there is no
-/// portal to ask.
-fn portal(
-    parent: &str,
-    request: &FileRequest,
-    folder: Option<&PathBuf>,
-) -> io::Result<Option<Vec<PathBuf>>> {
+/// Ask the portal: its OpenFile or SaveFile. `Ok(None)` for a cancel; an
+/// error where there is no portal to ask.
+fn portal(parent: &str, ask: &Ask, folder: Option<&PathBuf>) -> io::Result<Option<Vec<PathBuf>>> {
     static NEXT: AtomicU32 = AtomicU32::new(1);
     let mut bus = Bus::session()?;
     let token = format!(
@@ -125,13 +166,16 @@ fn portal(
         ("handle_token", Value::str(&token)),
         ("modal", Value::Bool(true)),
     ];
-    if request.multiple && !request.directory {
+    if ask.multiple() {
         options.push(("multiple", Value::Bool(true)));
     }
-    if request.directory {
+    if ask.directory() {
         options.push(("directory", Value::Bool(true)));
     }
-    if let Some(filter) = filter(request) {
+    if let Ask::Save(r) = ask {
+        options.push(("current_name", Value::str(&r.name)));
+    }
+    if let Some(filter) = filter(&ask.types()) {
         options.push((
             "filters",
             Value::Array("(sa(us))".into(), vec![filter.clone()]),
@@ -153,10 +197,13 @@ fn portal(
         destination: "org.freedesktop.portal.Desktop",
         path: "/org/freedesktop/portal/desktop",
         interface: "org.freedesktop.portal.FileChooser",
-        member: "OpenFile",
+        member: match ask {
+            Ask::Open(_) => "OpenFile",
+            Ask::Save(_) => "SaveFile",
+        },
         args: vec![
             Value::str(parent),
-            Value::str(title(request)),
+            Value::str(ask.title()),
             Value::dict(options),
         ],
     })?;
@@ -229,12 +276,19 @@ fn path_of(uri: &str) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsString::from_vec(out)))
 }
 
-/// With no portal: zenity, else kdialog. A cancel, or neither installed,
-/// is `None`.
-fn fallback(request: &FileRequest, folder: Option<&PathBuf>) -> Option<Vec<PathBuf>> {
-    zenity(request, folder)
-        .or_else(|| kdialog(request, folder))
-        .flatten()
+/// With no portal: zenity, else kdialog. `Ok(None)` for a cancel; where
+/// neither could be run, why there was no picker (`portal`, the portal's
+/// error, first).
+fn fallback(
+    ask: &Ask,
+    folder: Option<&PathBuf>,
+    portal: io::Error,
+) -> Result<Option<Vec<PathBuf>>, String> {
+    zenity(ask, folder)
+        .or_else(|| kdialog(ask, folder))
+        .ok_or_else(|| {
+            format!("no desktop portal to show a file picker ({portal}), and neither zenity nor kdialog is installed")
+        })
 }
 
 /// The paths a dialog printed, one a line; `None` (inside) for a cancel;
@@ -253,53 +307,67 @@ fn run(cmd: &mut Command) -> Option<Option<Vec<PathBuf>>> {
     Some((!paths.is_empty()).then_some(paths))
 }
 
-fn zenity(request: &FileRequest, folder: Option<&PathBuf>) -> Option<Option<Vec<PathBuf>>> {
+fn zenity(ask: &Ask, folder: Option<&PathBuf>) -> Option<Option<Vec<PathBuf>>> {
     let mut cmd = Command::new("zenity");
-    cmd.args([
-        "--file-selection",
-        "--title",
-        title(request),
-        "--separator=\n",
-    ]);
-    if request.directory {
+    cmd.args(["--file-selection", "--separator=\n", "--title"]);
+    cmd.arg(ask.title());
+    if ask.directory() {
         cmd.arg("--directory");
-    } else if request.multiple {
+    } else if ask.multiple() {
         cmd.arg("--multiple");
     }
-    // A name in the folder, not the folder: given the folder itself,
-    // zenity 4 (GTK 4) opens its parent with the folder selected.
-    if let Some(f) = folder {
-        cmd.arg(format!("--filename={}", f.join("x").display()));
+    match ask {
+        // The name suggested, in the folder; zenity asks before replacing.
+        Ask::Save(r) => {
+            cmd.arg("--save");
+            let name = folder.map_or_else(|| PathBuf::from(&r.name), |f| f.join(&r.name));
+            cmd.arg(format!("--filename={}", name.display()));
+        }
+        // A name in the folder, not the folder: given the folder itself,
+        // zenity 4 (GTK 4) opens its parent with the folder selected.
+        Ask::Open(_) => {
+            if let Some(f) = folder {
+                cmd.arg(format!("--filename={}", f.join("x").display()));
+            }
+        }
     }
-    let exts = request.extensions();
-    if !exts.is_empty() && !request.directory {
+    let types = ask.types();
+    let exts = types.extensions();
+    if !exts.is_empty() && !ask.directory() {
         let globs: Vec<String> = exts.iter().flat_map(|e| globs(e)).collect();
         cmd.arg(format!(
             "--file-filter={} | {}",
-            request.filter_name(),
+            types.filter_name(),
             globs.join(" ")
         ));
     }
     run(&mut cmd)
 }
 
-fn kdialog(request: &FileRequest, folder: Option<&PathBuf>) -> Option<Option<Vec<PathBuf>>> {
+fn kdialog(ask: &Ask, folder: Option<&PathBuf>) -> Option<Option<Vec<PathBuf>>> {
     let mut cmd = Command::new("kdialog");
-    cmd.args(["--title", title(request)]);
-    let start = folder
-        .map(|f| f.display().to_string())
-        .unwrap_or_else(|| ".".into());
-    if request.directory {
-        cmd.args(["--getexistingdirectory", &start]);
-    } else {
-        cmd.args(["--getopenfilename", &start]);
-        let exts = request.extensions();
-        if !exts.is_empty() {
-            let globs: Vec<String> = exts.iter().flat_map(|e| globs(e)).collect();
-            cmd.arg(format!("{}|{}", globs.join(" "), request.filter_name()));
+    cmd.arg("--title").arg(ask.title());
+    let start = folder.map_or_else(|| PathBuf::from("."), PathBuf::clone);
+    let types = ask.types();
+    let exts = types.extensions();
+    let filter = (!exts.is_empty()).then(|| {
+        let globs: Vec<String> = exts.iter().flat_map(|e| globs(e)).collect();
+        format!("{}|{}", globs.join(" "), types.filter_name())
+    });
+    match ask {
+        Ask::Open(r) if r.directory => {
+            cmd.arg("--getexistingdirectory").arg(&start);
         }
-        if request.multiple {
-            cmd.args(["--multiple", "--separate-output"]);
+        Ask::Open(r) => {
+            cmd.arg("--getopenfilename").arg(&start);
+            cmd.args(filter);
+            if r.multiple {
+                cmd.args(["--multiple", "--separate-output"]);
+            }
+        }
+        Ask::Save(r) => {
+            cmd.arg("--getsavefilename").arg(start.join(&r.name));
+            cmd.args(filter);
         }
     }
     run(&mut cmd)
@@ -318,8 +386,24 @@ mod tests {
         let expect = std::env::var("BLITZ_PICK_EXPECT").expect("BLITZ_PICK_EXPECT");
         let request = FileRequest::from_attributes(Some(".kdbx"), false, false);
         let folder = PathBuf::from(&expect).parent().map(PathBuf::from);
-        let answer = portal("", &request, folder.as_ref()).expect("a portal to ask");
+        let answer = portal("", &Ask::Open(&request), folder.as_ref()).expect("a portal to ask");
         assert_eq!(answer, Some(vec![PathBuf::from(expect)]));
+    }
+
+    /// The portal's save dialog, by hand as above: accept the name it
+    /// suggests, `$BLITZ_PICK_EXPECT`.
+    #[test]
+    #[ignore]
+    fn the_portal_saves() {
+        let expect = PathBuf::from(std::env::var("BLITZ_PICK_EXPECT").expect("BLITZ_PICK_EXPECT"));
+        let request = SaveRequest {
+            name: expect.file_name().unwrap().to_string_lossy().into_owned(),
+            accept: Accept::parse(".md"),
+            ..SaveRequest::default()
+        };
+        let folder = expect.parent().map(PathBuf::from);
+        let answer = portal("", &Ask::Save(&request), folder.as_ref()).expect("a portal to ask");
+        assert_eq!(answer, Some(vec![expect]));
     }
 
     /// zenity, where there is no portal: by hand, as the portal's test.
@@ -329,7 +413,7 @@ mod tests {
         let expect = std::env::var("BLITZ_PICK_EXPECT").expect("BLITZ_PICK_EXPECT");
         let request = FileRequest::from_attributes(Some(".kdbx"), false, false);
         let folder = PathBuf::from(&expect).parent().map(PathBuf::from);
-        let answer = fallback(&request, folder.as_ref());
+        let answer = zenity(&Ask::Open(&request), folder.as_ref()).flatten();
         assert_eq!(answer, Some(vec![PathBuf::from(expect)]));
     }
 

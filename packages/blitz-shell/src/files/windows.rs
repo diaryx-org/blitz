@@ -1,5 +1,6 @@
-//! PATCH(diaryx): Windows' picker for a file input: the Common Item
-//! Dialog (`IFileOpenDialog`), the window's child, as Edge's is.
+//! PATCH(diaryx): Windows' pickers, for a file input and for an app's Open
+//! and Save (`choose_paths`, `choose_save_path`): the Common Item Dialog
+//! (`IFileOpenDialog`, `IFileSaveDialog`), the window's child, as Edge's is.
 //!
 //! Its COM interfaces are declared here by hand, as the Windows SDK's
 //! `shobjidl_core.h` lays out their tables of methods, on top of
@@ -15,6 +16,8 @@
 //!   Windows matches in any case); none when any file will do.
 //! - **Folder**: the last one a file was chosen from; `webkitdirectory`
 //!   picks folders.
+//! - **Save**: the name suggested, the filter's first extension added to a
+//!   name typed without one, and the dialog asks before replacing a file.
 
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -22,23 +25,30 @@ use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::Arc;
 
-use blitz_traits::files::FileRequest;
-use windows_sys::Win32::Foundation::HWND;
+use blitz_traits::files::{FileRequest, SaveRequest};
+use windows_sys::Win32::Foundation::{ERROR_CANCELLED, HWND};
 use windows_sys::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
     CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows_sys::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows_sys::Win32::UI::Shell::{
-    FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
-    FOS_PICKFOLDERS, FileOpenDialog, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+    FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT,
+    FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog,
+    SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
 };
 use windows_sys::core::{GUID, HRESULT, PCWSTR, PWSTR};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
+use super::Picked;
+
 const IID_IFILEOPENDIALOG: GUID = GUID::from_u128(0xd57c7288_d4ad_4768_be02_9d969532d960);
+const IID_IFILESAVEDIALOG: GUID = GUID::from_u128(0x84bccd23_5fde_4cdb_aea4_af64b83d78ab);
 const IID_ISHELLITEM: GUID = GUID::from_u128(0x43826d1e_e718_42ee_bc55_a1e261c37bfe);
+
+/// A cancelled dialog's answer: `HRESULT_FROM_WIN32(ERROR_CANCELLED)`.
+const CANCELLED: HRESULT = (0x8007_0000u32 | ERROR_CANCELLED) as HRESULT;
 
 /// A method these tables keep the place of, never called here.
 type Unused = *const c_void;
@@ -50,9 +60,9 @@ struct IUnknownVtbl {
     release: unsafe extern "system" fn(this: *mut c_void) -> u32,
 }
 
-/// IModalWindow, then IFileDialog, then IFileOpenDialog.
+/// IModalWindow, then IFileDialog: the table both dialogs start with.
 #[repr(C)]
-struct IFileOpenDialogVtbl {
+struct IFileDialogVtbl {
     unknown: IUnknownVtbl,
     // IModalWindow
     show: unsafe extern "system" fn(this: *mut c_void, owner: HWND) -> HRESULT,
@@ -72,19 +82,26 @@ struct IFileOpenDialogVtbl {
     set_folder: unsafe extern "system" fn(this: *mut c_void, item: *mut c_void) -> HRESULT,
     get_folder: Unused,
     get_current_selection: Unused,
-    set_file_name: Unused,
+    set_file_name: unsafe extern "system" fn(this: *mut c_void, name: PCWSTR) -> HRESULT,
     get_file_name: Unused,
     set_title: unsafe extern "system" fn(this: *mut c_void, title: PCWSTR) -> HRESULT,
     set_ok_button_label: Unused,
     set_file_name_label: Unused,
     get_result: unsafe extern "system" fn(this: *mut c_void, item: *mut *mut c_void) -> HRESULT,
     add_place: Unused,
-    set_default_extension: Unused,
+    set_default_extension:
+        unsafe extern "system" fn(this: *mut c_void, extension: PCWSTR) -> HRESULT,
     close: Unused,
     set_client_guid: Unused,
     clear_client_data: Unused,
     set_filter: Unused,
-    // IFileOpenDialog
+}
+
+/// IFileDialog, then IFileOpenDialog's own. (IFileSaveDialog's own methods
+/// are never called: a save dialog is used through its IFileDialog table.)
+#[repr(C)]
+struct IFileOpenDialogVtbl {
+    dialog: IFileDialogVtbl,
     get_results: unsafe extern "system" fn(this: *mut c_void, items: *mut *mut c_void) -> HRESULT,
     get_selected_items: Unused,
 }
@@ -180,65 +197,77 @@ fn owner(window: &dyn Window) -> HWND {
     }
 }
 
-/// What the dialog's title says.
-fn title(request: &FileRequest) -> &'static str {
-    if request.directory {
+/// What an open dialog's title says: the app's, else one for what it asks.
+fn title(request: &FileRequest) -> String {
+    let default = if request.directory {
         "Choose a Folder"
     } else if request.multiple {
         "Choose Files"
     } else {
         "Choose a File"
-    }
+    };
+    request.title.clone().unwrap_or_else(|| default.into())
 }
 
-/// Show the dialog, on this thread, and wait for it: the paths chosen, or
-/// `None` for a cancel or a dialog that could not be shown.
-fn show(owner: HWND, request: &FileRequest, folder: Option<&Path>) -> Option<Vec<PathBuf>> {
-    // SAFETY: COM, as its documentation has it: an apartment of this
-    // thread's own, objects released before it is left.
+/// Run `f` in a single-threaded apartment of this thread's own, as COM's
+/// documentation has it, its objects released before it is left.
+fn in_apartment<T>(f: impl FnOnce() -> Picked<T>) -> Picked<T> {
+    // SAFETY: COM initialised on this thread, and uninitialised once, after
+    // `f` has dropped every object it made.
     unsafe {
         let init = CoInitializeEx(
             std::ptr::null(),
             (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
         );
-        let answer = (|| {
-            let mut raw = null_mut();
-            let hr = CoCreateInstance(
-                &FileOpenDialog,
-                null_mut(),
-                CLSCTX_INPROC_SERVER,
-                &IID_IFILEOPENDIALOG,
-                &mut raw,
-            );
-            if !succeeded(hr) {
-                return None;
-            }
-            let dialog = Com::<IFileOpenDialogVtbl>::from_raw(raw)?;
-            let v = dialog.vtbl();
+        let answer = f();
+        if succeeded(init) {
+            CoUninitialize();
+        }
+        answer
+    }
+}
 
-            let mut options = 0u32;
-            (v.get_options)(dialog.0, &mut options);
-            options |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
-            if request.directory {
-                options |= FOS_PICKFOLDERS;
-            } else {
-                options |= FOS_FILEMUSTEXIST;
-                if request.multiple {
-                    options |= FOS_ALLOWMULTISELECT;
-                }
-            }
-            (v.set_options)(dialog.0, options);
-            let title = wide(title(request));
-            (v.set_title)(dialog.0, title.as_ptr());
+/// A dialog of class `class`, through its interface `iid` with table `V`.
+fn create<V>(class: &GUID, iid: &GUID) -> Result<Com<V>, String> {
+    let mut raw = null_mut();
+    // SAFETY: an object of `class`, asked for the interface `V` is a table of.
+    unsafe {
+        let hr = CoCreateInstance(class, null_mut(), CLSCTX_INPROC_SERVER, iid, &mut raw);
+        if !succeeded(hr) {
+            return Err(format!("the file dialog could not be made ({hr:#010x})"));
+        }
+        Com::from_raw(raw).ok_or_else(|| "the file dialog could not be made".into())
+    }
+}
 
-            // `accept` as one filter. The strings live until the dialog is
-            // shown and gone.
-            let extensions = if request.directory {
-                Vec::new()
-            } else {
-                request.extensions()
-            };
-            let name = wide(&request.filter_name());
+/// Give a dialog its options (those it has, with `options` added), title,
+/// filter of `types`, and folder.
+///
+/// SAFETY: `this` is the dialog `v` is the table of.
+unsafe fn prepare(
+    v: &IFileDialogVtbl,
+    this: *mut c_void,
+    options: u32,
+    title: &str,
+    types: &FileRequest,
+    folder: Option<&Path>,
+) {
+    unsafe {
+        let mut have = 0u32;
+        (v.get_options)(this, &mut have);
+        (v.set_options)(this, have | options);
+        let title = wide(title);
+        (v.set_title)(this, title.as_ptr());
+
+        // `accept` as one filter. The strings live until the dialog has
+        // copied them.
+        let extensions = if types.directory {
+            Vec::new()
+        } else {
+            types.extensions()
+        };
+        if !extensions.is_empty() {
+            let name = wide(&types.filter_name());
             let spec = wide(
                 &extensions
                     .iter()
@@ -246,41 +275,77 @@ fn show(owner: HWND, request: &FileRequest, folder: Option<&Path>) -> Option<Vec
                     .collect::<Vec<_>>()
                     .join(";"),
             );
-            if !extensions.is_empty() {
-                let filter = COMDLG_FILTERSPEC {
-                    pszName: name.as_ptr(),
-                    pszSpec: spec.as_ptr(),
-                };
-                (v.set_file_types)(dialog.0, 1, &filter);
-                (v.set_file_type_index)(dialog.0, 1);
-            }
+            let filter = COMDLG_FILTERSPEC {
+                pszName: name.as_ptr(),
+                pszSpec: spec.as_ptr(),
+            };
+            (v.set_file_types)(this, 1, &filter);
+            (v.set_file_type_index)(this, 1);
+        }
 
-            if let Some(folder) = folder {
-                let path = wide_path(folder);
-                let mut item = null_mut();
-                if succeeded(SHCreateItemFromParsingName(
-                    path.as_ptr(),
-                    null_mut(),
-                    &IID_ISHELLITEM,
-                    &mut item,
-                )) && let Some(item) = Com::<IShellItemVtbl>::from_raw(item)
-                {
-                    (v.set_folder)(dialog.0, item.0);
-                }
+        if let Some(folder) = folder {
+            let path = wide_path(folder);
+            let mut item = null_mut();
+            if succeeded(SHCreateItemFromParsingName(
+                path.as_ptr(),
+                null_mut(),
+                &IID_ISHELLITEM,
+                &mut item,
+            )) && let Some(item) = Com::<IShellItemVtbl>::from_raw(item)
+            {
+                (v.set_folder)(this, item.0);
             }
+        }
+    }
+}
 
-            // Cancelled: ERROR_CANCELLED, as an HRESULT.
-            if !succeeded((v.show)(dialog.0, owner)) {
-                return None;
+/// Show a prepared dialog, and wait for it: `Ok(false)` for a cancel.
+///
+/// SAFETY: `this` is the dialog `v` is the table of.
+unsafe fn shown(v: &IFileDialogVtbl, this: *mut c_void, owner: HWND) -> Result<bool, String> {
+    match unsafe { (v.show)(this, owner) } {
+        hr if succeeded(hr) => Ok(true),
+        CANCELLED => Ok(false),
+        hr => Err(format!("the file dialog could not be shown ({hr:#010x})")),
+    }
+}
+
+/// The open dialog, on this thread, waited for.
+fn show_open(owner: HWND, request: &FileRequest, folder: Option<&Path>) -> Picked<Vec<PathBuf>> {
+    in_apartment(|| {
+        let dialog = create::<IFileOpenDialogVtbl>(&FileOpenDialog, &IID_IFILEOPENDIALOG)?;
+        let v = dialog.vtbl();
+        let mut options = FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+        if request.directory {
+            options |= FOS_PICKFOLDERS;
+        } else {
+            options |= FOS_FILEMUSTEXIST;
+            if request.multiple {
+                options |= FOS_ALLOWMULTISELECT;
             }
-
+        }
+        // SAFETY: `dialog` is the object `v` is the table of.
+        unsafe {
+            prepare(
+                &v.dialog,
+                dialog.0,
+                options,
+                &title(request),
+                request,
+                folder,
+            );
+            if !shown(&v.dialog, dialog.0, owner)? {
+                return Ok(None);
+            }
             let mut paths = Vec::new();
             if request.multiple && !request.directory {
                 let mut raw = null_mut();
                 if !succeeded((v.get_results)(dialog.0, &mut raw)) {
-                    return None;
+                    return Ok(None);
                 }
-                let items = Com::<IShellItemArrayVtbl>::from_raw(raw)?;
+                let Some(items) = Com::<IShellItemArrayVtbl>::from_raw(raw) else {
+                    return Ok(None);
+                };
                 let mut count = 0u32;
                 (items.vtbl().get_count)(items.0, &mut count);
                 for i in 0..count {
@@ -293,29 +358,69 @@ fn show(owner: HWND, request: &FileRequest, folder: Option<&Path>) -> Option<Vec
                 }
             } else {
                 let mut raw = null_mut();
-                if !succeeded((v.get_result)(dialog.0, &mut raw)) {
-                    return None;
+                if succeeded((v.dialog.get_result)(dialog.0, &mut raw))
+                    && let Some(item) = Com::<IShellItemVtbl>::from_raw(raw)
+                {
+                    paths.extend(path_of(&item));
                 }
-                let item = Com::<IShellItemVtbl>::from_raw(raw)?;
-                paths.extend(path_of(&item));
             }
-            Some(paths)
-        })();
-        if succeeded(init) {
-            CoUninitialize();
+            Ok(Some(paths))
         }
-        answer
-    }
+    })
 }
 
-pub(super) fn pick(window: &Arc<dyn Window>, request: FileRequest, answer: super::Answer) -> bool {
+/// The save dialog, on this thread, waited for.
+fn show_save(owner: HWND, request: &SaveRequest, folder: Option<&Path>) -> Picked<PathBuf> {
+    in_apartment(|| {
+        let dialog = create::<IFileDialogVtbl>(&FileSaveDialog, &IID_IFILESAVEDIALOG)?;
+        let v = dialog.vtbl();
+        let types = request.types();
+        let options = FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_OVERWRITEPROMPT;
+        let title = request.title.clone().unwrap_or_else(|| "Save".into());
+        // SAFETY: `dialog` is the object `v` is the table of.
+        unsafe {
+            prepare(v, dialog.0, options, &title, &types, folder);
+            let name = wide(&request.name);
+            (v.set_file_name)(dialog.0, name.as_ptr());
+            if let Some(ext) = types.extensions().first() {
+                let ext = wide(ext);
+                (v.set_default_extension)(dialog.0, ext.as_ptr());
+            }
+            if !shown(v, dialog.0, owner)? {
+                return Ok(None);
+            }
+            let mut raw = null_mut();
+            if !succeeded((v.get_result)(dialog.0, &mut raw)) {
+                return Ok(None);
+            }
+            Ok(Com::<IShellItemVtbl>::from_raw(raw).and_then(|item| path_of(&item)))
+        }
+    })
+}
+
+pub(super) fn open(
+    window: &Arc<dyn Window>,
+    request: FileRequest,
+    answer: super::PathsAnswer<Vec<PathBuf>>,
+) -> bool {
     // An HWND is a number; it crosses to the dialog's thread as one.
     let owner = owner(&**window) as isize;
     let folder = request.folder.clone().or_else(super::last_folder);
-    let directory = request.directory;
     super::on_thread(
-        directory,
-        move || show(owner as HWND, &request, folder.as_deref()),
+        move || show_open(owner as HWND, &request, folder.as_deref()),
+        answer,
+    )
+}
+
+pub(super) fn save(
+    window: &Arc<dyn Window>,
+    request: SaveRequest,
+    answer: super::PathsAnswer<PathBuf>,
+) -> bool {
+    let owner = owner(&**window) as isize;
+    let folder = request.folder.clone().or_else(super::last_folder);
+    super::on_thread(
+        move || show_save(owner as HWND, &request, folder.as_deref()),
         answer,
     )
 }
@@ -331,7 +436,7 @@ mod tests {
     fn the_dialog_answers() {
         let expect = PathBuf::from(std::env::var("BLITZ_PICK_EXPECT").expect("BLITZ_PICK_EXPECT"));
         let request = FileRequest::from_attributes(Some(".kdbx"), false, false);
-        let answer = show(null_mut(), &request, expect.parent());
-        assert_eq!(answer, Some(vec![expect]));
+        let answer = show_open(null_mut(), &request, expect.parent());
+        assert_eq!(answer, Ok(Some(vec![expect])));
     }
 }
