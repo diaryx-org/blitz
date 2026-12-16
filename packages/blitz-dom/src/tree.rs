@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use blitz_traits::node_id::NodeId;
 use slotmap::{Key as _, KeyData, SlotMap};
+use style::dom::OpaqueNode;
 
 use crate::Node;
 
@@ -24,6 +25,19 @@ fn to_id(key: NodeKey) -> NodeId {
     NodeId::from_u64(key.data().as_ffi())
 }
 
+/// The slot index part of a raw [`NodeId`]: its low 32 bits.
+#[inline(always)]
+fn slot_index(raw: u64) -> usize {
+    raw as u32 as usize
+}
+
+/// A node's identity in Stylo. Read back by [`NodeTree::id_of_opaque`], and
+/// by nothing else: on a 32-bit target the cast drops the id's version.
+#[inline(always)]
+pub(crate) fn opaque_of(id: NodeId) -> OpaqueNode {
+    OpaqueNode(id.as_u64() as usize)
+}
+
 /// The versioned map in which the nodes of the DOM tree are stored, backed by
 /// a [`slotmap::SlotMap`].
 ///
@@ -33,6 +47,9 @@ fn to_id(key: NodeKey) -> NodeId {
 /// `None`, and indexing panics) instead of aliasing the new occupant.
 pub struct NodeTree {
     map: SlotMap<NodeKey, Node>,
+    /// The id of the live node in each slot, by slot index, and the null id
+    /// for an empty slot. See [`NodeTree::id_of_opaque`].
+    live_ids: Vec<NodeId>,
     /// Bumped whenever box geometry may have moved (layout ran or a scroll
     /// offset changed). Values derived from `final_layout()` (e.g. hoisted
     /// paint child offsets) are memoised against it. Starts at 1 so that a
@@ -47,6 +64,7 @@ impl NodeTree {
     pub(crate) fn new() -> Self {
         Self {
             map: SlotMap::with_key(),
+            live_ids: Vec::new(),
             geometry_generation: AtomicU64::new(1),
             viewport_scroll: crate::Point::ZERO,
         }
@@ -98,12 +116,31 @@ impl NodeTree {
 
     /// Insert a node constructed with knowledge of its own id.
     pub(crate) fn insert_with_key(&mut self, f: impl FnOnce(NodeId) -> Node) -> NodeId {
-        to_id(self.map.insert_with_key(|key| f(to_id(key))))
+        let id = to_id(self.map.insert_with_key(|key| f(to_id(key))));
+        let slot = slot_index(id.as_u64());
+        if slot >= self.live_ids.len() {
+            self.live_ids.resize(slot + 1, NodeId::default());
+        }
+        self.live_ids[slot] = id;
+        id
     }
 
     /// Remove the node with the given id, returning it if it was still live.
     pub(crate) fn remove(&mut self, id: NodeId) -> Option<Node> {
-        self.map.remove(to_key(id))
+        let node = self.map.remove(to_key(id))?;
+        self.live_ids[slot_index(id.as_u64())] = NodeId::default();
+        Some(node)
+    }
+
+    /// The id of the live node which Stylo knows as `opaque`
+    /// ([`Node::opaque`]), if there is one.
+    ///
+    /// An [`OpaqueNode`] is a `usize`, which on a 32-bit target (`wasm32`)
+    /// keeps a [`NodeId`]'s slot index and loses its version, so it cannot be
+    /// turned back into an id by itself: the version is the slot's own.
+    pub(crate) fn id_of_opaque(&self, opaque: OpaqueNode) -> Option<NodeId> {
+        let id = *self.live_ids.get(slot_index(opaque.id() as u64))?;
+        (self.contains_key(id) && opaque_of(id) == opaque).then_some(id)
     }
 
     /// Iterate over all live `(NodeId, &Node)` pairs.

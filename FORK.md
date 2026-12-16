@@ -409,6 +409,14 @@ whole device pixel, at most half a pixel from where its paths would be.
 `BLITZ_SVG_RASTER_CACHE=0` in the environment turns it off. Only an SVG
 `<img>`: an inline `<svg>` and an SVG background are drawn as before.
 
+And CSS animations in a browser, from Diaryx's web app, whose dialogs dimmed
+the page and never appeared. Stylo knows a node by a `usize`, which on
+`wasm32` holds a `NodeId`'s slot index and not its version, so the id read
+back from it named no node: every animation was dropped as one whose element
+had left the document, and the element stayed at its first keyframe. The id
+comes from the node storage now (`blitz-dom`, `NodeTree::id_of_opaque`), and
+a dropped node's animations go with it.
+
 And a package upstream does not have, `blitz-tui` (on the `tui` branch until
 it merges into `leaf`): Blitz's laid-out page painted into a terminal's
 character cells, a sibling of `blitz-paint` and `blitz-shell` that keeps the

@@ -55,7 +55,7 @@ impl crate::document::BaseDocument {
         // Mark actively animating nodes as dirty
         let mut sets = self.animations.sets.write();
         for (key, set) in sets.iter_mut() {
-            let node_id = NodeId::from_u64(key.node.id() as u64);
+            let node_id = self.nodes.id_of_opaque(key.node);
 
             // Drop animations belonging to nodes that are no longer in the
             // document. A removed element is never restyled, so it would never
@@ -63,15 +63,12 @@ impl crate::document::BaseDocument {
             // would then keep `has_active_animations` set forever and force a
             // redraw every frame. Emptying the set here lets the `retain` below
             // discard it so the flag can clear on this same pass.
-            let in_document = self
-                .nodes
-                .get(node_id)
-                .is_some_and(|node| node.flags.is_in_document());
-            if !in_document {
+            let in_document = node_id.filter(|&node_id| self.nodes[node_id].flags.is_in_document());
+            let Some(node_id) = in_document else {
                 set.animations.clear();
                 set.transitions.clear();
                 continue;
-            }
+            };
 
             self.nodes[node_id].set_restyle_hint(RestyleHint::RESTYLE_SELF);
 
@@ -142,9 +139,8 @@ impl crate::document::BaseDocument {
             .extend(nodes_needing_style_image_flush);
 
         for opaque in self.snapshots.keys() {
-            let id = NodeId::from_u64(opaque.id() as u64);
-            if let Some(node) = self.nodes.get_mut(id) {
-                node.set_has_snapshot(false);
+            if let Some(id) = self.nodes.id_of_opaque(*opaque) {
+                self.nodes[id].set_has_snapshot(false);
             }
         }
         self.snapshots.clear();
@@ -173,8 +169,8 @@ impl crate::document::BaseDocument {
             if sets.keys().any(|key| key.node == node) {
                 continue;
             }
-            let node_id = NodeId::from_u64(node.id() as u64);
-            if let Some(data) = self.nodes.get(node_id).and_then(|node| node.element_data()) {
+            let node_id = self.nodes.id_of_opaque(node);
+            if let Some(data) = node_id.and_then(|id| self.nodes[id].element_data()) {
                 data.may_have_animations.store(false, Ordering::Relaxed);
             }
         }

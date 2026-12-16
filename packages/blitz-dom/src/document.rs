@@ -1162,7 +1162,20 @@ impl BaseDocument {
     pub(crate) fn remove_node_from_tree(&mut self, node_id: NodeId) -> Option<Node> {
         self.clear_interaction_state_for_removed_node(node_id);
         self.forget_layout_child(node_id);
-        self.nodes.remove(node_id)
+        let node = self.nodes.remove(node_id)?;
+        // Its animations go with it. On a 32-bit target the next node in this
+        // slot has the same identity in Stylo and would carry them on.
+        if node
+            .element_data()
+            .is_some_and(|el| el.may_have_animations.load(Ordering::Relaxed))
+        {
+            let opaque = node.opaque();
+            self.animations
+                .sets
+                .write()
+                .retain(|key, _| key.node != opaque);
+        }
+        Some(node)
     }
 
     /// Take `node_id`, which is leaving the slab, out of its layout parent's

@@ -1055,7 +1055,7 @@ impl Node {
 
     /// The node's identity in Stylo (the key of its snapshot).
     pub(crate) fn opaque(&self) -> OpaqueNode {
-        OpaqueNode(self.id.as_u64() as usize)
+        crate::tree::opaque_of(self.id)
     }
 
     pub fn print_tree(&self, level: usize) {
