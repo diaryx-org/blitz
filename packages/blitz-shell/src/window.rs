@@ -555,6 +555,11 @@ impl<Rend: WindowRenderer> View<Rend> {
         }
 
         if !is_blocked && is_visible {
+            // On Wayland, hold the next redraw until the compositor has shown
+            // this frame. A hidden window's frames are not shown, and drawing
+            // another would block this thread on the swapchain (and with it
+            // the document) until the window is seen again.
+            self.window.pre_present_notify();
             self.renderer.render(|scene| {
                 paint_scene(
                     scene,
