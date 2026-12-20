@@ -135,6 +135,34 @@ frame there, 2026-12-12, where classic vello's whole frame is 6.4 ms).
 `blitz-paint` keeps such a picture's pixels instead (`svg-raster-cache`,
 FORK.md).
 
+## A window not shown, on Wayland
+
+A Wayland window's frames are presented with Mailbox where the surface
+offers it (`present_mode` in the window renderer, `PATCH(diaryx)`); the
+published code asks for `AutoVsync`, which is FIFO, everywhere.
+
+With FIFO, and a compositor without `wp_fifo_v1` (river 0.5.2 on wlroots
+0.20.2 has none), Mesa's `vkQueuePresentKHR` waits for the frame callback of
+the frame before. A compositor sends no callback to a window it is not
+showing, one on another workspace or wholly covered, so the second frame
+drawn to such a window blocked the event loop's thread until the window was
+shown again: every window of the app with it. Found in flower on
+2026-12-20, where a change of settings redraws every window and one was
+covered; and in kdbx on 2026-12-16, which neither saved nor locked while on
+another workspace.
+
+Mailbox never waits, and on Wayland does not tear: the compositor shows the
+newest buffer at each refresh. It paces nothing either, so blitz-shell holds
+a window's next redraw until the compositor's frame callback
+(`pre_present_notify` in `View::redraw`): a window shown draws at the
+display's rate at most, and one not shown draws one frame and waits. Not
+`AutoNoVsync`, which takes Immediate first and tears where the compositor
+allows it. X11 keeps FIFO, whose wait there ends, as winit has no such hold
+for it; so does every other platform.
+
+It goes when the compositors in use have `wp_fifo_v1` and commit timing,
+with which Mesa's FIFO no longer waits on a window not shown.
+
 ## What it does not do
 
 The atlas grows to 8 pages of 4096 × 4096; a bitmap glyph that finds none

@@ -34,6 +34,34 @@ fn spawn_init<F: Future<Output = ()>>(f: F) {
     pollster::block_on(f);
 }
 
+/// PATCH(diaryx): whether the window is a Wayland compositor's.
+fn is_wayland(window: &dyn WindowHandle) -> bool {
+    use wgpu::rwh::RawDisplayHandle;
+    matches!(
+        window.display_handle().map(|handle| handle.as_raw()),
+        Ok(RawDisplayHandle::Wayland(_))
+    )
+}
+
+/// PATCH(diaryx): how a window's frames are presented. On Wayland, Mailbox
+/// where the surface offers it: presenting never waits. With FIFO, Mesa waits
+/// in `vkQueuePresentKHR` for the frame callback of the frame before, unless
+/// the compositor has `wp_fifo_v1`; a compositor sends no callback to a
+/// window it is not showing (another workspace, or wholly covered), so the
+/// second frame drawn to such a window blocked the thread that drew it, and
+/// with it every window of the app, until that window was shown again.
+/// Mailbox does not tear on Wayland, and paces nothing: blitz-shell holds a
+/// window's next redraw until its frame callback (`pre_present_notify`).
+/// Elsewhere the mode is the published one. Not `AutoNoVsync`, which takes
+/// Immediate first, and that tears where the compositor allows it.
+fn present_mode(wayland: bool, offered: &[PresentMode]) -> PresentMode {
+    if wayland && offered.contains(&PresentMode::Mailbox) {
+        PresentMode::Mailbox
+    } else {
+        PresentMode::AutoVsync
+    }
+}
+
 struct ActiveRenderState {
     renderer: VelloGpuRenderer,
     resources: Resources,
@@ -198,6 +226,7 @@ impl WindowRenderer for VelloGpuWindowRenderer {
         let render_settings = self.config.render_settings.clone();
         self.scene = VelloGpuScene::new_with(width as u16, height as u16, render_settings.level());
 
+        let wayland = is_wayland(&*window_handle);
         let surface = self
             .wgpu_context
             .create_surface(window_handle)
@@ -241,6 +270,7 @@ impl WindowRenderer for VelloGpuWindowRenderer {
 
             let adapter = &device_handle.adapter;
             let caps = surface.get_capabilities(adapter);
+            let present_mode = present_mode(wayland, &caps.present_modes);
             let mut alpha_modes = caps.alpha_modes;
 
             if !alpha_modes.contains(&composite_alpha_mode) {
@@ -299,7 +329,7 @@ impl WindowRenderer for VelloGpuWindowRenderer {
                     formats: vec![DEFAULT_TEXTURE_FORMAT],
                     width,
                     height,
-                    present_mode: PresentMode::AutoVsync,
+                    present_mode,
                     desired_maximum_frame_latency,
                     alpha_mode: composite_alpha_mode,
                     view_formats: vec![],
