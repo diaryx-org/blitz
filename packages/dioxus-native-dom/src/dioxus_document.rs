@@ -254,11 +254,13 @@ impl Document for DioxusDocument {
         self.flush_queued_mounted_events();
 
         // Applying mutations and running mounted handlers can queue events (e.g. focus
-        // events from a mounted handler calling `set_focus`). Their handlers may leave the
-        // vdom with more work, so ask to be polled again.
-        if self.flush_pending_dom_events() {
-            waker.wake_by_ref();
-        }
+        // events from a mounted handler calling `set_focus`).
+        self.flush_pending_dom_events();
+
+        // The vdom had work, so this poll left no waker with its tasks: ask to be polled
+        // again, until it has none. The redraw that follows a change cannot be relied on
+        // for that, as a hidden window is not redrawn, and its tasks would stop.
+        waker.wake_by_ref();
 
         true
     }
