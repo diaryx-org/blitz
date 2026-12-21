@@ -1,5 +1,5 @@
 use peniko::Color;
-use vello_gpu::RenderSettings;
+use vello_gpu::{MemorySettings, RenderSettings};
 use wgpu::{Features, Limits};
 
 #[derive(Clone)]
@@ -25,12 +25,22 @@ pub struct VelloGpuRendererOptions {
     pub glyph_caching: bool,
 }
 
+/// PATCH(diaryx): Vello's settings, with glyph atlas pages of 1024 x 1024 (4 MB) rather than
+/// 4096 x 4096: a page is allocated whole for the first glyph drawn, so a window with one word
+/// in it held 64 MB. As many pages as make up the same capacity (PATCH.md).
+fn render_settings() -> RenderSettings {
+    let mut memory = MemorySettings::default();
+    memory.glyph_atlas_config.atlas_size = (1024, 1024);
+    memory.glyph_atlas_config.max_atlases = 128;
+    RenderSettings::default().with_memory_settings(memory)
+}
+
 impl Default for VelloGpuRendererOptions {
     fn default() -> Self {
         Self {
             features: None,
             limits: None,
-            render_settings: RenderSettings::default(),
+            render_settings: render_settings(),
             base_color: Color::WHITE,
             composite_alpha_mode: anyrender::CompositeAlphaMode::Auto,
             // PATCH(diaryx): 2 and not 1, as anyrender_vello's here: a frame is drawn while

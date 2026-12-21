@@ -109,7 +109,7 @@ one. Not on wasm, which cannot block for a device.
 
 ## A window's frames
 
-Three defaults, so that an app built on dioxus-native, which sets none of
+Four defaults, so that an app built on dioxus-native, which sets none of
 them, gets them (`src/common/options.rs`, `src/wgpu/window_renderer.rs`,
 `PATCH(diaryx)`):
 
@@ -121,6 +121,15 @@ them, gets them (`src/common/options.rs`, `src/wgpu/window_renderer.rs`,
   images differ by at most 1 in 255. Upstream still calls the atlas
   experimental; a run it cannot serve (skewed, stroked, not a solid color,
   or above the atlas's largest font size) is drawn as before.
+- **Glyph atlas pages of 1024 x 1024**, 4 MB, where Vello's are 4096 x 4096,
+  64 MB. A page is allocated whole for the first glyph drawn, so with the
+  cache on every window held 64 MB for its first word: a counter's GPU memory
+  at 800 x 600 was 92 MB and is 33 MB (Asahi, M3 Pro, 2026-12-21). 128 pages
+  rather than 8, the same capacity. vello_gpu binds one page at a time, so
+  text spread over several takes more draws: at 3024 x 1964, no measurable
+  change for prose; 0.8 to 1.2 ms a frame more (17 %) for a page of 5200
+  random CJK ideographs, which 2048 x 2048 pages (16 MB) would avoid. The
+  images differ by at most 1 in 255.
 - **A frame latency of 2**, as `patches/anyrender_vello` has and for its
   reason: a frame is drawn while the one before waits to be shown.
 - **No wait for the GPU after presenting**, the same change as
@@ -165,7 +174,7 @@ with which Mesa's FIFO no longer waits on a window not shown.
 
 ## What it does not do
 
-The atlas grows to 8 pages of 4096 × 4096; a bitmap glyph that finds none
+The atlas grows to 128 pages of 1024 × 1024; a bitmap glyph that finds none
 of them with room still falls back to a pixmap paint, and panics. An emoji
 strike is at most 160 px square.
 
