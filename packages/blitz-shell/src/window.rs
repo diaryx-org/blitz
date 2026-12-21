@@ -436,6 +436,17 @@ impl<Rend: WindowRenderer> View<Rend> {
         }
     }
 
+    /// Ask for a redraw after an input event given to the document. It goes
+    /// through the queue the event's `Poll` does, and not straight to the
+    /// window: asked for there, the frame is drawn before that poll has run
+    /// what the page's handlers changed, so it shows the page as it was, and
+    /// the change takes a second frame.
+    fn request_redraw_after_event(&self) {
+        self.proxy.send_event(BlitzShellEvent::RequestRedraw {
+            doc_id: self.doc.id(),
+        });
+    }
+
     /// Milliseconds on the clock the wheel smoother runs on.
     fn wheel_now(&self) -> f64 {
         self.wheel_clock.elapsed().as_secs_f64() * 1000.0
@@ -921,7 +932,7 @@ impl<Rend: WindowRenderer> View<Rend> {
             }
             WindowEvent::Ime(ime_event) => {
                 self.doc.handle_ui_event(UiEvent::Ime(winit_ime_to_blitz(ime_event)));
-                self.request_redraw();
+                self.request_redraw_after_event();
             },
             WindowEvent::ModifiersChanged(new_state) => {
                 // Store new keyboard modifier (ctrl, shift, etc) state for later use
@@ -1033,7 +1044,7 @@ impl<Rend: WindowRenderer> View<Rend> {
                 if let PointerKind::Touch(finger_id) = kind {
                     self.pointer_ids.remove(finger_id);
                 }
-                self.request_redraw();
+                self.request_redraw_after_event();
             }
             WindowEvent::PointerMoved { position, source, primary, .. } => {
                 self.finish_wheel_before_move(position);
@@ -1133,7 +1144,7 @@ impl<Rend: WindowRenderer> View<Rend> {
                 };
 
                 self.doc.handle_ui_event(event);
-                self.request_redraw();
+                self.request_redraw_after_event();
             }
             WindowEvent::MouseWheel { delta, phase, source, .. } => {
                 // PATCH(diaryx): winit's pixel delta is in physical pixels
