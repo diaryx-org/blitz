@@ -147,7 +147,7 @@ use alloc::vec::Vec;
 use vello_common::filter::{FilterData, FilterLayerPlacement};
 use vello_common::filter_effects::{Filter, FilterPrimitive};
 use vello_common::kurbo::Affine;
-use vello_common::geometry::{RectU16, SizeU16};
+use vello_common::geometry::{PaddingU16, RectU16, SizeU16};
 use vello_common::peniko::BlendMode;
 use vello_common::record::{CommandRecorder, LayerProps, Node, RecordedLayer, RecordedLayerKind};
 use vello_common::strip::visit_strip_fill_segments;
@@ -859,11 +859,14 @@ impl<'a, 'p> Scheduler<'a, 'p> {
         };
 
         let parent_region = parent_state.draw_state.target;
-        // A lens reads only from under its own pane: its bevel bends toward the middle.
+        // A lens's bevel bends toward the middle and reads only from under its own pane; its
+        // rim and its bleed read from around it.
+        let reach = lens.as_ref().map_or(0, Lens::reach);
         let read_bbox = match filter_data {
             Some(filter_data) => clip_path.bbox.expand(filter_data.filter_padding),
             None => clip_path.bbox,
         }
+        .expand(PaddingU16::new(reach, reach, reach, reach))
         .intersect(parent_region.layer_bbox);
         if read_bbox.is_empty() || clip_path.bbox.intersect(read_bbox).is_empty() {
             return Ok(());

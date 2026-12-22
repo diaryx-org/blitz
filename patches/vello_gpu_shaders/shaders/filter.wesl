@@ -190,6 +190,11 @@ fn lens_field(
 /// nothing from outside it is read. Red and blue are bent a little more and less than green.
 /// The rim's outermost pixels catch a light from the top left, and its reflection opposite.
 ///
+/// What is round the glass shows in it twice, where it is asked to. The outermost pixels hold a
+/// line of what lies `rim` outside, as light entering the glass from the side does; and within
+/// `bleed` of the edge the color from as far outside it spreads in, fading. `shade` darkens a
+/// hairline at the very edge, most where it faces up or down, and the light runs inside it.
+///
 /// A lens that melds draws its glass as one body (`lens_field`), each pane's part tinted as
 /// that pane is, and outside the body
 /// only the shadow it casts, over nothing: the pass's result is drawn over the backdrop it was
@@ -221,6 +226,9 @@ fn apply_lens(
     let depth = -field.x;
     let outward = field.yz;
 
+    // The rim, the bleed and the shade.
+    let around = bitcast<vec4<f32>>(load_filter_texel(texel_offset, at + 2u));
+
     var color = sample_source_linear(source_origin, source_size, pos);
     var light = 0.0;
     if bezel > 0.0 && depth > 0.0 && depth < bezel {
@@ -234,22 +242,58 @@ fn apply_lens(
         color = sample_source_linear(source_origin, source_size, pos + shift);
         let dispersion = shape.w;
         if dispersion > 0.0 {
-            color.r = sample_source_linear(source_origin, source_size, pos + shift * (1.0 + dispersion)).r;
-            color.b = sample_source_linear(source_origin, source_size, pos + shift * (1.0 - dispersion)).b;
+            // Seven steps from red to blue, each color's share falling away from its own end,
+            // so that an edge under the bevel parts into a spectrum and not three copies.
+            var parted = vec3<f32>(0.0);
+            for (var i = -3; i <= 3; i++) {
+                let s = f32(i) / 3.0;
+                let there = sample_source_linear(source_origin, source_size, pos + shift * (1.0 + dispersion * s)).rgb;
+                parted += there * vec3<f32>(max(s, 0.0) * 0.5, (1.0 - abs(s)) / 3.0, max(-s, 0.0) * 0.5);
+            }
+            color = vec4<f32>(parted, color.a);
         }
 
         // The light: a line on the rim's outermost pixels, brightest where the rim faces the
         // light or faces away from it, and a faint sheen across the rest of the bevel.
         let facing = abs(dot(outward, vec2<f32>(-0.70710678, -0.70710678)));
-        let line = 1.0 - smoothstep(0.0, max(1.5, bezel * 0.08), depth);
+        let width = max(1.5, bezel * 0.08);
+        let inset = select(0.0, width, around.z > 0.0);
+        let line = smoothstep(0.0, max(inset, 0.0001), depth)
+            * (1.0 - smoothstep(inset, inset + width, depth));
         light = clamp(shape.z * (line * (0.2 + 0.8 * facing * facing) + 0.12 * u3 * facing), 0.0, 1.0);
     }
+    if depth > 0.0 && depth < around.y {
+        // The color round the glass, from six points about half as far outside the edge as it
+        // spreads in: a blur wide enough that only the color is seen.
+        let across = vec2<f32>(-outward.y, outward.x) * around.y * 0.35;
+        var spread = vec4<f32>(0.0);
+        for (var i = 0; i < 6; i++) {
+            let out = outward * (depth + around.y * (0.25 + 0.25 * f32(i % 3)));
+            let side = across * (f32(i / 3) * 2.0 - 1.0 + 0.5 * f32(i % 3) - 0.5);
+            spread += sample_source_linear(source_origin, source_size, pos + out + side) / 6.0;
+        }
+        let near = 1.0 - depth / around.y;
+        color = mix(color, spread, 0.5 * near * near);
+    }
+
+    // The line at the edge: what is outside, and the shade over it.
+    var shade = 0.0;
+    if depth > -1.0 && (around.x > 0.0 || around.z > 0.0) {
+        let line = 1.0 - smoothstep(0.0, max(1.5, bezel * 0.08), depth);
+        if around.x > 0.0 {
+            let outside = sample_source_linear(source_origin, source_size, pos + outward * (around.x + depth));
+            color = mix(color, outside, 0.6 * line);
+        }
+        shade = clamp(around.z * line * (0.4 + 0.6 * abs(outward.y)), 0.0, 1.0);
+    }
     if !melds {
+        color = vec4<f32>(color.rgb * (1.0 - shade), color.a);
         return color + (vec4<f32>(1.0) - color) * light;
     }
 
     // The glass's own color over what shows through it, then the light on its rim.
     color = tint + color * (1.0 - tint.a);
+    color = vec4<f32>(color.rgb * (1.0 - shade), color.a);
     color += (vec4<f32>(1.0) - color) * light;
     // The body's edge, and past it the shadow it casts.
     let coverage = clamp(depth + 0.5, 0.0, 1.0);

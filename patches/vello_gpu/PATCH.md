@@ -109,7 +109,10 @@ rounded rectangles, flat in the middle, with a convex bevel `bezel` wide
 inside the edge. Each pixel of the bevel shows the backdrop from further in,
 by up to `refraction` at the edge, as Snell's law bends a ray through a
 squircle profile of glass (index 1.5); red and blue part from green by
-`dispersion`, and the rim's outermost pixels are lit by `highlight`. This
+`dispersion`, and the rim's outermost pixels are lit by `highlight`. The
+outermost pixels can also show a line of what is `rim` outside the pane, the
+color round it can spread `bleed` into it, and `shade` darkens a hairline at
+the edge, with the light just inside. This
 is the refraction of Apple's Liquid Glass, and what CSS builds from
 `feDisplacementMap` and `feSpecularLighting` over a map of the element's
 bevel; here the map is worked out in the shader from the panes' shapes.
@@ -132,8 +135,9 @@ filtered region, so the shader needs no scene coordinates; at most 16
 panes), flagged in the header's bit 21, and `FilterPassPlan::init` runs a
 `LENS` pass (14) after the filter's other passes and before its color
 matrix, so the matrix tints the glass. The bevel bends toward the middle,
-so nothing outside the glass is read, and a lens alone reads only the
-clip's bounding box. A lens with no filter is a record of the matrix-only
+so it reads nothing outside the glass; the rim and the bleed do, and the
+backdrop is read as far past the clip's bounding box as the further of them
+(`Lens::reach`). A lens with no filter is a record of the matrix-only
 type with no matrix. The pass is in `patches/vello_gpu_shaders`. Six
 tests, among 149.
 

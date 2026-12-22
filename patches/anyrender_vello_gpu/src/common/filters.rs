@@ -69,7 +69,7 @@ pub(crate) fn convert_filter_effect(effect: &FilterEffect) -> Option<FilterPrimi
 /// columns and no rows, whose values are (blitz-paint's `Glass::effect` writes them)
 ///
 /// ```text
-/// refraction bezel highlight dispersion
+/// refraction bezel highlight dispersion rim bleed shade
 /// melds(0|1) smooth  shadow(dx dy blur  r g b a)
 /// then for each pane: x0 y0 x1 y1 radius  tint(r g b a)
 /// ```
@@ -77,7 +77,7 @@ pub(crate) fn convert_filter_effect(effect: &FilterEffect) -> Option<FilterPrimi
 /// in the coordinates of the layer, colors premultiplied. `convert_filter` skips the step, as
 /// it skips any convolution.
 pub(crate) fn backdrop_lens(backdrop_filter: &Filter) -> Option<vello_gpu::Lens> {
-    const HEADER: usize = 13;
+    const HEADER: usize = 16;
     const PANE: usize = 9;
     let values = backdrop_filter
         .nodes()
@@ -110,11 +110,14 @@ pub(crate) fn backdrop_lens(backdrop_filter: &Filter) -> Option<vello_gpu::Lens>
         bezel: values[1],
         highlight: values[2],
         dispersion: values[3],
-        meld: (values[4] != 0.0).then(|| vello_gpu::Meld {
-            smooth: values[5],
-            shadow_offset: (values[6], values[7]),
-            shadow_blur: values[8],
-            shadow: [values[9], values[10], values[11], values[12]],
+        rim: values[4],
+        bleed: values[5],
+        shade: values[6],
+        meld: (values[7] != 0.0).then(|| vello_gpu::Meld {
+            smooth: values[8],
+            shadow_offset: (values[9], values[10]),
+            shadow_blur: values[11],
+            shadow: [values[12], values[13], values[14], values[15]],
         }),
     })
 }

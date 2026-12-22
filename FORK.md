@@ -332,11 +332,15 @@ beside the standard `url(#id)`, which Stylo's Servo build cannot parse
 (`blitz-paint/src/filters.rs`). Its `feGaussianBlur`, `feColorMatrix` and
 `feOffset` are read as one chain, enough for blurred shapes that merge.
 
-And glass: `--blitz-glass: <refraction> <bezel> [<highlight> [<dispersion>]]`
+And glass: `--blitz-glass: <refraction> <bezel> [<highlight> [<dispersion>
+[<rim> [<bleed> [<shade>]]]]]`
 on an element makes its border box a pane its backdrop is seen through,
 after its `backdrop-filter` if it has one (`blitz-paint/src/glass.rs`).
 The pane is flat but for a bevel inside its edge, which bends what is under
 it toward the middle as a convex rim refracts, and catches a light.
+The last three, 0 if left out, are what is round it: a line at the edge that
+shows what is `<rim>` outside the pane, the color round it spread `<bleed>`
+into it, and a hairline `<shade>` dark that shows clear glass on a pale page.
 `--blitz-glass-group: <length>` on an element makes one body of glass of
 its children: panes that come within that length of each other join, a
 neck growing between them as between two drops, wherever they are laid out

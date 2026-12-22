@@ -14,6 +14,11 @@
 //! `dispersion`, 0 if left out, is how far red and blue part from green there, as a share of
 //! the bend. A renderer that draws no glass draws the backdrop filter without it.
 //!
+//! Three more, each 0 if left out, are what is round the glass and its edge:
+//! `<rim>`, a length, has the outermost pixels show what lies that far outside the pane;
+//! `<bleed>`, a length, spreads the color round the pane into it that far; and `<shade>`, from
+//! 0 to 1, darkens a hairline at the very edge, so that clear glass shows on a pale page.
+//!
 //! ```css
 //! .group { --blitz-glass-group: 12px; }
 //! .group > .pane { /* as above, with a background and a box-shadow */ }
@@ -68,6 +73,9 @@ pub(crate) struct Glass {
     bezel: f64,
     highlight: f64,
     dispersion: f64,
+    rim: f64,
+    bleed: f64,
+    shade: f64,
 }
 
 /// One pane: a rounded rectangle in the coordinates of the layer the glass is pushed with,
@@ -88,7 +96,8 @@ pub(crate) struct Meld {
 }
 
 impl Glass {
-    /// `<refraction> <bezel> [<highlight> [<dispersion>]]`, lengths scaled to device pixels.
+    /// `<refraction> <bezel> [<highlight> [<dispersion> [<rim> [<bleed> [<shade>]]]]]`,
+    /// lengths scaled to device pixels.
     pub(crate) fn parse(value: &str, scale: f64) -> Option<Self> {
         let numbers: Vec<f64> = value
             .split_whitespace()
@@ -99,13 +108,16 @@ impl Glass {
             bezel: numbers.get(1)? * scale,
             highlight: numbers.get(2).copied().unwrap_or(0.6),
             dispersion: numbers.get(3).copied().unwrap_or(0.0),
+            rim: numbers.get(4).map_or(0.0, |rim| rim * scale),
+            bleed: numbers.get(5).map_or(0.0, |bleed| bleed * scale),
+            shade: numbers.get(6).copied().unwrap_or(0.0),
         })
     }
 
     /// The glass as a filter step: a convolution of no columns and no rows, whose values are
     ///
     /// ```text
-    /// refraction bezel highlight dispersion
+    /// refraction bezel highlight dispersion rim bleed shade
     /// melds(0|1) smooth  shadow(dx dy blur  r g b a)
     /// then for each pane: x0 y0 x1 y1 radius  tint(r g b a)
     /// ```
@@ -117,6 +129,9 @@ impl Glass {
             self.bezel as f32,
             self.highlight as f32,
             self.dispersion as f32,
+            self.rim as f32,
+            self.bleed as f32,
+            self.shade as f32,
         ];
         match meld {
             Some(meld) => {

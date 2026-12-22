@@ -414,6 +414,15 @@ pub struct Lens {
     pub highlight: f32,
     /// How far red and blue part from green, as a share of the displacement: 0 for none.
     pub dispersion: f32,
+    /// How far outside the glass its outermost pixels see: they hold a line of what the glass
+    /// is about to cover. 0 for none.
+    pub rim: f32,
+    /// How far into the glass the color round it spreads, and how far out that is taken from.
+    /// 0 for none.
+    pub bleed: f32,
+    /// How dark the hairline at the very edge is, from 0 (none) to 1: what tells clear glass
+    /// from a page as pale as its light. The light then runs just inside it.
+    pub shade: f32,
     /// The panes joined into one body. Without it there is one pane, the layer's clip is
     /// its outline, and the lens only bends what the clip shows.
     pub meld: Option<Meld>,
@@ -454,6 +463,16 @@ impl Lens {
     /// How many panes one lens draws.
     pub const MAX_PANES: usize = 16;
 
+    /// How far outside its panes the lens reads the backdrop, in whole pixels.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a reach in pixels, saturated"
+    )]
+    pub(crate) fn reach(&self) -> u16 {
+        self.rim.max(self.bleed).max(0.0).ceil() as u16
+    }
+
     /// The lens as it lies in the scene, under `transform`.
     pub(crate) fn transformed(&self, transform: &vello_common::kurbo::Affine) -> Self {
         #[expect(clippy::cast_possible_truncation, reason = "a scale factor")]
@@ -478,6 +497,9 @@ impl Lens {
             refraction: self.refraction * scale,
             highlight: self.highlight,
             dispersion: self.dispersion,
+            rim: self.rim * scale,
+            bleed: self.bleed * scale,
+            shade: self.shade,
             meld: self.meld.map(|meld| Meld {
                 smooth: meld.smooth * scale,
                 shadow_offset: offset(meld.shadow_offset),
@@ -495,6 +517,7 @@ impl Lens {
 /// ```text
 /// 0  bezel       refraction  highlight  dispersion
 /// 1  smooth      panes       shadow dx  shadow dy
+/// 2  rim         bleed       shade
 /// 3  shadow color
 /// 4  shadow blur melds(0|1)
 /// 8  the first pane: x0 y0 x1 y1
@@ -535,7 +558,7 @@ impl GpuLens {
                 meld.shadow_offset.0,
                 meld.shadow_offset.1,
             ],
-            [0.0; 4],
+            [lens.rim, lens.bleed, lens.shade, 0.0],
             meld.shadow,
             [meld.shadow_blur, melds, 0.0, 0.0],
         ];
@@ -1440,6 +1463,9 @@ mod tests {
             refraction: 16.0,
             highlight: 0.5,
             dispersion: 0.1,
+            rim: 6.5,
+            bleed: 4.0,
+            shade: 0.3,
             meld: None,
         }
     }
@@ -1465,6 +1491,7 @@ mod tests {
         assert_eq!(context.filters.len(), 6);
         let stored = texels(&context.filters[3..]);
         assert_eq!(stored[0], [12.0, 16.0, 0.5, 0.1]);
+        assert_eq!(stored[2], [6.5, 4.0, 0.3, 0.0]);
         // One pane, and no meld.
         assert_eq!((stored[1][1], stored[4][1]), (1.0, 0.0));
         assert_eq!(stored[8], [6.0, 12.0, 106.0, 52.0]);
@@ -1574,6 +1601,9 @@ mod tests {
             (40.0, 24.0, 32.0)
         );
         assert_eq!((scaled.highlight, scaled.dispersion), (0.5, 0.1));
+        assert_eq!((scaled.rim, scaled.bleed, scaled.shade), (13.0, 8.0, 0.3));
+        // It reads as far out as the further of the two.
+        assert_eq!((lens.reach(), scaled.reach()), (7, 13));
         // A shadow's offset is scaled and not moved.
         let meld = scaled.meld.unwrap();
         assert_eq!((meld.smooth, meld.shadow_blur), (18.0, 36.0));
