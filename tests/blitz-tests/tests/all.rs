@@ -21,6 +21,7 @@ mod checked_attribute;
 mod clipboard;
 mod comment_layout;
 mod custom_widget_layout;
+mod data_url_image_cache;
 mod detached_attribute;
 mod details_element;
 mod device_coalescing;

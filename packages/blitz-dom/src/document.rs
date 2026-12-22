@@ -3,6 +3,7 @@ use crate::events::{DragMode, EventQueue, WheelGesture, handle_dom_event};
 use crate::layout::construct::ConstructionTask;
 use crate::layout::damage::ALL_DAMAGE;
 use crate::mutator::ViewportMut;
+use crate::mutator::is_data_url;
 use crate::net::{
     ImageHandler, Resource, ResourceHandler, ResourceLoadResponse, StylesheetHandler,
     StylesheetLoader,
@@ -249,6 +250,9 @@ pub(crate) struct ResizeObserverEntry {
     pub(crate) last_size: Option<BlitzResizeEvent>,
 }
 
+/// The fewest images of `data:` URLs kept before those not shown are let go.
+const DATA_IMAGES_KEPT: usize = 32;
+
 pub struct BaseDocument {
     /// ID of the document
     id: usize,
@@ -408,6 +412,10 @@ pub struct BaseDocument {
     /// Cache of loaded images, keyed by URL. Allows reusing images across multiple
     /// elements without re-fetching from the network.
     pub(crate) image_cache: HashMap<String, ImageData>,
+    /// How many of `image_cache` are of `data:` URLs, and the number at which those no
+    /// node shows are next let go ([`Self::cache_image`]).
+    data_images: usize,
+    data_images_sweep_at: usize,
 
     /// Tracks in-flight image requests. When an image is being fetched, additional
     /// requests for the same URL are queued here instead of starting new fetches.
@@ -584,6 +592,8 @@ impl BaseDocument {
             has_changes: false,
             deferred_construction_nodes: Vec::new(),
             image_cache: HashMap::new(),
+            data_images: 0,
+            data_images_sweep_at: DATA_IMAGES_KEPT,
             pending_images: HashMap::new(),
             pending_style_image_nodes: Vec::new(),
             pending_critical_resources: HashSet::new(),
@@ -1798,6 +1808,36 @@ impl BaseDocument {
         }
     }
 
+    /// Keep a loaded image for the next element that asks for its URL.
+    ///
+    /// A `data:` URL's bytes are in the page, so its image can always be made again without
+    /// the network, and a page that draws with them (an editor whose picture of a paragraph
+    /// is a new URL at each keystroke) names each once and never again. Those no node shows
+    /// any more are let go whenever as many have been added as were in use, so that the
+    /// sweep costs each image added a constant.
+    fn cache_image(&mut self, url: &str, image: ImageData) {
+        if is_data_url(url) {
+            if self.data_images >= self.data_images_sweep_at {
+                self.image_cache
+                    .retain(|url, image| !is_data_url(url) || image.is_shared());
+                self.data_images = self
+                    .image_cache
+                    .keys()
+                    .filter(|url| is_data_url(url))
+                    .count();
+                self.data_images_sweep_at = (self.data_images * 2).max(DATA_IMAGES_KEPT);
+            }
+            self.data_images += 1;
+        }
+        self.image_cache.insert(url.to_string(), image);
+    }
+
+    /// How many loaded images are kept, for the tests.
+    #[doc(hidden)]
+    pub fn cached_image_count(&self) -> usize {
+        self.image_cache.len()
+    }
+
     /// Cache a loaded image and apply it to all nodes waiting on it
     /// (`<img>` elements, `background-image` layers and `mask-image` layers).
     fn apply_loaded_image(&mut self, url: &str, image: ImageData) {
@@ -1810,8 +1850,7 @@ impl BaseDocument {
             waiting_nodes.len()
         );
 
-        // Cache the image
-        self.image_cache.insert(url.to_string(), image.clone());
+        self.cache_image(url, image.clone());
 
         // Apply to all waiting nodes
         for (node_id, image_type) in waiting_nodes {

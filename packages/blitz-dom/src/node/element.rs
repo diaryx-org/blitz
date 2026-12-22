@@ -917,6 +917,19 @@ pub enum ImageData {
     None,
 }
 
+impl ImageData {
+    /// Whether anything else holds this image: for the one in the image cache, whether a
+    /// node shows it.
+    pub(crate) fn is_shared(&self) -> bool {
+        match self {
+            Self::Raster(image) => image.data.strong_count() > 1,
+            #[cfg(feature = "svg")]
+            Self::Svg(image) => Arc::strong_count(&image.tree) > 1,
+            Self::None => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Status {
     Ok,
