@@ -262,8 +262,9 @@ dictation and the space bar's trackpad), which came from leaf's `patches/`;
 it, an event loop that ends with its activity, and hovers left to the
 window's views, for TalkBack's explore-by-touch), from Diaryx's Android
 app; and `winit-web` (an input method through a hidden textarea, which is
-what raises a phone's keyboard, given only for a tap on text), from
-Diaryx's web build.
+what raises a phone's keyboard, given only for a tap on text; and a redraw
+asked for twice in a frame is drawn in it, not put off to the next), from
+Diaryx's web build and unit's gallery.
 
 And `dioxus-native` itself, in `patches/dioxus-native`: `open_window`, so
 an app opens more windows than the one it was launched in, each running a

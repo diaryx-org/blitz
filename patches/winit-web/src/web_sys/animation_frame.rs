@@ -33,8 +33,11 @@ impl AnimationFrameHandler {
     }
 
     pub fn request(&self) {
-        if let Some(handle) = self.handle.take() {
-            self.window.cancel_animation_frame(handle).expect("Failed to cancel animation frame");
+        // leaf patch: a frame already asked for is kept. Cancelled and asked for again, as it was,
+        // it goes to the browser's next frame; and a page that asks at the start of every frame,
+        // from a `requestAnimationFrame` of its own, put its redraw off for as long as it moved.
+        if self.handle.get().is_some() {
+            return;
         }
 
         let handle = self

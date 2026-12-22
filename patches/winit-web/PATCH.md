@@ -19,7 +19,17 @@ dictation have nowhere to go. A page has no API to raise a keyboard: one
 comes up only for an editable element given focus, and on iOS only when the
 focus is given while a tap is being handled.
 
+**A page that moved was hardly drawn.** `request_redraw` cancelled the
+animation frame already asked for and asked for another, which the browser
+gives in its next frame and not this one. A page that asks for a redraw at
+the start of each frame, from a `requestAnimationFrame` of its own, so put
+its drawing off for as long as it kept moving: unit's gallery drew 3 frames
+of 276 (Chromium, 2026-12-21).
+
 ## What the patch does
+
+`animation_frame.rs`: a redraw asked for while one is pending is that one.
+
 
 `ime.rs` gives the window an input method through a hidden `<textarea>` of
 its own, marked `data-winit-ime`, laid over the IME cursor area and
@@ -68,6 +78,6 @@ An application that never asks for the IME gets the old behaviour.
 
 ## Upstream
 
-Not prepared. Upstream winit-web, as of 0.31.0-beta.4, has no input method
+Not prepared. The redraw is worth sending by itself. Upstream winit-web, as of 0.31.0-beta.4, has no input method
 at all; a hidden
 editable element is how browser-based editors over a canvas get one.
