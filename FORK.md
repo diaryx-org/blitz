@@ -417,6 +417,10 @@ had left the document, and the element stayed at its first keyframe. The id
 comes from the node storage now (`blitz-dom`, `NodeTree::id_of_opaque`), and
 a dropped node's animations go with it.
 
+And the arcs of `clip-path: path()` turned the way their sweep flag says: it
+was read backwards (`blitz-paint/src/render/clip_path.rs`), so a rounded
+corner was cut inward.
+
 And a frame callback, `requestAnimationFrame` for a page moved from Rust
 (`ShellProvider::request_frame` in `blitz-traits`, and `next_frame`, the same
 as a future), from unit's springs, which stepped on a 16 ms sleep: off the

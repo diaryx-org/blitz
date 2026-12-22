@@ -385,10 +385,10 @@ fn svg_path_to_bezpath<Angle: Copy, N>(
                         ArcSize::Large => true,
                         ArcSize::Small => false,
                     },
-                    // TODO: check mapping is correct
+                    // An SVG path's sweep flag, which is 1 for clockwise.
                     sweep: match arc_sweep {
-                        ArcSweep::Ccw => true,
-                        ArcSweep::Cw => false,
+                        ArcSweep::Ccw => false,
+                        ArcSweep::Cw => true,
                     },
                 };
                 let arc = kurbo::Arc::from_svg_arc(&svg_arc)?;
