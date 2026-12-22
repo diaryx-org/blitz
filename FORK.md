@@ -417,6 +417,14 @@ had left the document, and the element stayed at its first keyframe. The id
 comes from the node storage now (`blitz-dom`, `NodeTree::id_of_opaque`), and
 a dropped node's animations go with it.
 
+And a frame callback, `requestAnimationFrame` for a page moved from Rust
+(`ShellProvider::request_frame` in `blitz-traits`, and `next_frame`, the same
+as a future), from unit's springs, which stepped on a 16 ms sleep: off the
+display's beat, never above 60 a second, and each step drawn a frame after it
+was made. `View::redraw` calls what waits before it resolves the page, and
+polls the document, so what a frame changes is drawn in it. A window that is
+not seen has no frames, and its callbacks wait, as a browser's do.
+
 And a package upstream does not have, `blitz-tui` (on the `tui` branch until
 it merges into `leaf`): Blitz's laid-out page painted into a terminal's
 character cells, a sibling of `blitz-paint` and `blitz-shell` that keeps the

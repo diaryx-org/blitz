@@ -15,7 +15,7 @@ use blitz_traits::events::{
     BlitzWheelPhase, BlitzWheelSource, MouseEventButton, MouseEventButtons, PointerCoords,
     PointerDetails, UiEvent,
 };
-use blitz_traits::shell::Viewport;
+use blitz_traits::shell::{FrameCallbacks, Viewport};
 use winit::dpi::{LogicalPosition, PhysicalInsets, PhysicalPosition, PhysicalSize};
 use winit::keyboard::PhysicalKey;
 
@@ -119,6 +119,9 @@ pub struct View<Rend: WindowRenderer> {
     wheel: WheelSmoother,
     wheel_at: PhysicalPosition<f64>,
     wheel_clock: Instant,
+    /// What the page waits for the next frame with
+    /// ([`ShellProvider::request_frame`](blitz_traits::shell::ShellProvider::request_frame)).
+    frames: Arc<FrameCallbacks>,
     pub safe_area_insets: PhysicalInsets<u32>,
 
     #[cfg(target_arch = "wasm32")]
@@ -221,6 +224,7 @@ impl<Rend: WindowRenderer> View<Rend> {
         // Create shell provider
         let shell_provider =
             BlitzShellProvider::new(winit_window.clone(), proxy.clone(), config.doc.id());
+        let frames = Arc::clone(&shell_provider.frames);
 
         let mut doc = config.doc;
         let mut inner = doc.inner_mut();
@@ -262,6 +266,7 @@ impl<Rend: WindowRenderer> View<Rend> {
             wheel: WheelSmoother::default(),
             wheel_at: Default::default(),
             wheel_clock: Instant::now(),
+            frames,
             #[cfg(feature = "accessibility")]
             accessibility,
 
@@ -403,6 +408,13 @@ impl<Rend: WindowRenderer> View<Rend> {
             )
         });
 
+        drop(inner);
+
+        // A redraw asked for before the renderer was active was let drop.
+        if !self.frames.is_empty() {
+            self.request_redraw();
+        }
+
         true
     }
 
@@ -521,6 +533,17 @@ impl<Rend: WindowRenderer> View<Rend> {
         }
     }
 
+    /// Tells the page a frame begins, and runs what its tasks do with it, so
+    /// that it is drawn in this frame and not the next.
+    fn begin_frame(&mut self) {
+        if self.frames.run()
+            && let Some(waker) = &self.waker
+        {
+            let cx = std::task::Context::from_waker(waker);
+            self.doc.poll(Some(cx));
+        }
+    }
+
     pub fn redraw(&mut self) {
         #[cfg(target_os = "ios")]
         self.ios_request_redraw.set(false);
@@ -537,6 +560,10 @@ impl<Rend: WindowRenderer> View<Rend> {
 
         if self.wheel.is_active(self.wheel_now()) {
             self.scroll_wheel_for_frame();
+        }
+        // A window not seen has no frames: its callbacks wait.
+        if self.is_visible {
+            self.begin_frame();
         }
         let animation_time = self.current_animation_time();
         let is_visible = self.is_visible;

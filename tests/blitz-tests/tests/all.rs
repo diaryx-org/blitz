@@ -64,6 +64,7 @@ mod link_rel_attribute;
 mod native_pointer_capture;
 mod native_pointer_id;
 mod native_wheel_data;
+mod next_frame;
 mod oof_dynamic_cb;
 mod outset_box_shadow_shape;
 mod overflow_after_container_relayout;

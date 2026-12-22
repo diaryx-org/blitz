@@ -1,6 +1,10 @@
 //! Abstraction over windowing / operating system ("shell") functionality
 
 use cursor_icon::CursorIcon;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 
 /// Type representing an error performing a clipboard operation
 // TODO: fill out with meaningful errors
@@ -10,6 +14,19 @@ pub struct ClipboardError;
 /// to access that functionality without depending on a specific shell environment.
 pub trait ShellProvider: Send + Sync + 'static {
     fn request_redraw(&self) {}
+
+    // PATCH(diaryx): `requestAnimationFrame`, for a page moved from Rust.
+    /// Call `callback` once, as the next frame begins: before the document is
+    /// polled, resolved and painted for it, so what the callback changes is in
+    /// that frame. It asks for the frame too. A window that is not seen draws
+    /// none, and the callback waits until it is seen again.
+    ///
+    /// False where the shell has no frames to tell of, and the callback is
+    /// dropped. [`next_frame`] is this as a future.
+    fn request_frame(&self, callback: FrameCallback) -> bool {
+        let _ = callback;
+        false
+    }
     fn set_cursor(&self, icon: Option<CursorIcon>) {
         let _ = icon;
     }
@@ -83,6 +100,82 @@ pub trait ShellProvider: Send + Sync + 'static {
 
 pub struct DummyShellProvider;
 impl ShellProvider for DummyShellProvider {}
+
+/// What [`ShellProvider::request_frame`] calls as a frame begins.
+pub type FrameCallback = Box<dyn FnOnce() + Send>;
+
+/// The callbacks waiting for a window's next frame: a shell's side of
+/// [`ShellProvider::request_frame`].
+#[derive(Default)]
+pub struct FrameCallbacks(Mutex<Vec<FrameCallback>>);
+
+impl FrameCallbacks {
+    pub fn push(&self, callback: FrameCallback) {
+        self.0.lock().unwrap().push(callback);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.lock().unwrap().is_empty()
+    }
+
+    /// Call those waiting now, and say whether there were any. One asked for
+    /// meanwhile, by a callback itself, waits for the frame after.
+    pub fn run(&self) -> bool {
+        let waiting = std::mem::take(&mut *self.0.lock().unwrap());
+        let any = !waiting.is_empty();
+        for callback in waiting {
+            callback();
+        }
+        any
+    }
+}
+
+/// Wait for `shell`'s next frame ([`ShellProvider::request_frame`]). A task
+/// woken by it is polled before that frame is resolved, so its changes are
+/// drawn in it. False, at once, where the shell has no frames to tell of.
+pub fn next_frame(shell: &dyn ShellProvider) -> NextFrame {
+    let state = Arc::new(Mutex::new(FrameState::default()));
+    let begun = Arc::clone(&state);
+    let coming = shell.request_frame(Box::new(move || {
+        let waker = {
+            let mut state = begun.lock().unwrap();
+            state.begun = true;
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }));
+    NextFrame { state, coming }
+}
+
+#[derive(Default)]
+struct FrameState {
+    begun: bool,
+    waker: Option<Waker>,
+}
+
+/// The future [`next_frame`] gives.
+pub struct NextFrame {
+    state: Arc<Mutex<FrameState>>,
+    coming: bool,
+}
+
+impl Future for NextFrame {
+    type Output = bool;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<bool> {
+        if !self.coming {
+            return Poll::Ready(false);
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.begun {
+            return Poll::Ready(true);
+        }
+        state.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
 
 /// The system color scheme (light and dark mode)
 #[derive(Default, Debug, Clone, Copy, PartialEq)]

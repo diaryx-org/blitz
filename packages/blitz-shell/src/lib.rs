@@ -39,7 +39,7 @@ pub use blitz_traits::files::{Accept, ChosenFile, FileRequest, FileSource, SaveR
 #[cfg(feature = "data-uri")]
 pub use crate::net::DataUriNetProvider;
 
-use blitz_traits::shell::ShellProvider;
+use blitz_traits::shell::{FrameCallback, FrameCallbacks, ShellProvider};
 use std::sync::Arc;
 use winit::cursor::{Cursor, CursorIcon};
 use winit::dpi::{LogicalPosition, LogicalSize};
@@ -90,6 +90,8 @@ pub struct BlitzShellProvider {
     window: Arc<dyn Window>,
     proxy: BlitzShellProxy,
     doc_id: usize,
+    /// What waits for the window's next frame: the view runs them.
+    pub(crate) frames: Arc<FrameCallbacks>,
 }
 impl BlitzShellProvider {
     pub fn new(window: Arc<dyn Window>, proxy: BlitzShellProxy, doc_id: usize) -> Self {
@@ -97,6 +99,7 @@ impl BlitzShellProvider {
             window,
             proxy,
             doc_id,
+            frames: Arc::default(),
         }
     }
 }
@@ -106,6 +109,12 @@ impl ShellProvider for BlitzShellProvider {
         self.proxy.send_event(BlitzShellEvent::RequestRedraw {
             doc_id: self.doc_id,
         });
+    }
+    // PATCH(diaryx): run by `View::redraw`.
+    fn request_frame(&self, callback: FrameCallback) -> bool {
+        self.frames.push(callback);
+        self.request_redraw();
+        true
     }
     fn set_cursor(&self, icon: Option<CursorIcon>) {
         match icon {
