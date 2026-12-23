@@ -474,7 +474,7 @@ impl Painter<'_> {
             return;
         }
 
-        self.background(styles, bbox.intersect(clip));
+        self.background(styles, bbox, clip);
         if node
             .data
             .is_element_with_tag_name(&blitz_dom::local_name!("img"))
@@ -651,8 +651,8 @@ impl Painter<'_> {
         }
     }
 
-    /// Fill the cells whose centres `area` covers.
-    fn background(&mut self, styles: &ComputedValues, area: Rect) {
+    /// Fill the cells whose centres the part of `b` in `clip` covers.
+    fn background(&mut self, styles: &ComputedValues, b: Rect, clip: Rect) {
         let cc = styles.clone_color();
         let (c, a) = rgb(&styles.get_background_color().resolve_to_absolute(&cc));
         if a < 0.05 {
@@ -660,10 +660,17 @@ impl Painter<'_> {
         }
         // A box too thin to cover a cell's centre but a cell wide — a menu's
         // separator, a rule — is a line through the row it sits in, drawn
-        // only over cells nothing else is drawn in.
+        // only over cells nothing else is drawn in. Thin of itself: a taller
+        // box scrolled out of view leaves a sliver at the edge it went past,
+        // or nothing, and is no rule there.
         let m = self.m;
-        if area.y1 - area.y0 < m.ch / 2.0 && area.x1 - area.x0 >= m.cw {
-            let r = ((area.y0 + area.y1) / 2.0 / m.ch).floor() as i32;
+        let area = b.intersect(clip);
+        if b.y1 - b.y0 < m.ch / 2.0 && b.x1 - b.x0 >= m.cw {
+            let mid = (b.y0 + b.y1) / 2.0;
+            if mid < clip.y0 || mid >= clip.y1 {
+                return;
+            }
+            let r = (mid / m.ch).floor() as i32;
             let c0 = (area.x0 / m.cw).round() as i32;
             let c1 = (area.x1 / m.cw).round() as i32;
             for col in c0..c1 {

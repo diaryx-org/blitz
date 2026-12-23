@@ -181,3 +181,52 @@ fn a_box_over_the_page_keeps_its_own_corners() {
     assert!(lines[0].starts_with("┌─┐─"), "{t}");
     assert!(lines[2].starts_with("└─┘─"), "{t}");
 }
+
+/// A bar a row high over a scroller holding a filled box and a thin rule,
+/// scrolled `top` pixels down.
+fn scrolled(top: f64) -> Grid {
+    let opts = options();
+    let ch = opts.metrics.ch;
+    let mut doc = page(
+        &format!(
+            "<body style='margin:0'><div style='height:{ch}px'>Bar</div>\
+             <div id='s' style='height:{}px; overflow-y:auto'>\
+             <div style='height:{}px; background:red'></div>\
+             <div style='height:2px; margin:{}px 0; background:white'></div>\
+             <div style='height:{}px'></div></div></body>",
+            ch * 5.0,
+            ch * 2.0,
+            ch / 2.0 - 1.0,
+            ch * 20.0,
+        ),
+        &opts,
+        40,
+        10,
+    );
+    {
+        let mut inner = doc.inner_mut();
+        let id = inner.query_selector("#s").unwrap().unwrap();
+        inner.scroll_to(id, 0.0, top, blitz_dom::ScrollBehavior::Instant);
+    }
+    blitz_tui::settle(&mut doc, 0.0);
+    blitz_tui::paint(&doc.inner(), &opts, 40, 10)
+}
+
+#[test]
+fn a_box_scrolled_out_of_view_leaves_no_rule_at_the_edge() {
+    let ch = f64::from(options().metrics.ch);
+    // The box partly in view, a sliver of it, and none of it.
+    for top in [ch, ch * 1.75, ch * 2.0, ch * 4.0] {
+        let text = scrolled(top).text();
+        assert_eq!(text.lines().next(), Some("Bar"), "at {top}:\n{text}");
+    }
+}
+
+#[test]
+fn a_thin_box_is_a_rule_while_its_middle_is_in_view() {
+    let ch = f64::from(options().metrics.ch);
+    let rules = |top| scrolled(top).text().matches('─').count();
+    assert_eq!(rules(0.0), 40);
+    assert_eq!(rules(ch * 2.0), 40);
+    assert_eq!(rules(ch * 4.0), 0);
+}
