@@ -139,7 +139,14 @@ so it reads nothing outside the glass; the rim and the bleed do, and the
 backdrop is read as far past the clip's bounding box as the further of them
 (`Lens::reach`). A lens with no filter is a record of the matrix-only
 type with no matrix. The pass is in `patches/vello_gpu_shaders`. Six
-tests, among 149.
+tests, among 151.
+
+A `Lens` with a `Material` is drawn by the `GLASS` pass (15) in place of
+`LENS`: 72 numbers (`Material` says which is which) that the caller has worked
+out, stored whole as 18 texels, then two for each pane, flagged in the
+header's bit 22. The pass reads two pictures, the blurred backdrop the filter
+before it made and the sharp one it was made from, so `needs_copy_pass` keeps
+the latter in the scratch texture. Two tests.
 
 Checked on 0.4 on Linux (Asahi), drawn into an image by
 `anyrender_vello_gpu`'s `VelloGpuImageRenderer`: pills and panels over

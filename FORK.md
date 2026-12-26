@@ -358,6 +358,17 @@ more filter pass over the backdrop (`patches/vello_gpu/PATCH.md`); classic
 `vello` draws neither backdrop nor glass. `anyrender_vello_gpu` also gains
 `VelloGpuImageRenderer`, the same drawing into an image with no window.
 
+`--blitz-glass: regular|clear|control|slider [light|dark] [<amount>]` names a
+material instead: iOS 26's Liquid Glass as UiUi (github.com/ktiays/UiUi, MIT)
+records it, worked out from the pane's size (`blitz-paint/src/glass_material.rs`,
+`LICENSE-UIUI`). `regular` and `clear` are panes, `<amount>` how tinted from 0
+through 0.5 to 1; `control` and `slider` are the lens a tab bar's choice or a
+slider's thumb lifts into, `<amount>` how far it has. A material is the whole
+of the pane, its frost, tint, shadow and rim light: the element's own
+`backdrop-filter`, background, border and shadows are not drawn, and are what a
+browser shows. A group takes its first child's material. A renderer other than
+`vello-gpu` draws no box for one.
+
 And the lengths of a `filter` or `backdrop-filter` (a blur, a drop shadow,
 an SVG filter's) drawn in CSS pixels: they were device pixels, so a blur
 halved on a 2x screen.

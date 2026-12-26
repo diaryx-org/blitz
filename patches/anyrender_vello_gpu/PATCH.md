@@ -96,7 +96,9 @@ that cannot be mistaken for itself and that nothing drew before: a
 `ConvolveMatrix` of no columns and no rows, whose values are the glass, its
 panes and what melds them (`blitz-paint/src/glass.rs` writes them).
 `backdrop_lens` (`src/common/filters.rs`) reads them back, and both scene
-painters pass the lens to `push_layer_with_backdrop`. The layer's clip is
+painters pass the lens to `push_layer_with_backdrop`. A `ConvolveMatrix` of
+no columns and one row is a material: 72 numbers, what melds its panes, then
+the panes. The layer's clip is
 the one pane's outline, or a box round a body that melds.
 
 ## Into an image

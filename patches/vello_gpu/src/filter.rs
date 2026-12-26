@@ -48,6 +48,9 @@ const COLOR_MATRIX_TEXEL: u32 = 4;
 /// PATCH(diaryx): set in the header when a lens follows the filter's own record and its color
 /// matrix, if it has one.
 const HAS_LENS_MASK: u32 = 1 << 21;
+/// PATCH(diaryx): set beside [`HAS_LENS_MASK`] when the lens is a [`Material`], which has a
+/// pass of its own.
+const HAS_GLASS_MASK: u32 = 1 << 22;
 
 const _: () = assert!(
     COLOR_MATRIX_TEXEL as usize * BYTES_PER_TEXEL == FILTER_SIZE_BYTES,
@@ -59,9 +62,9 @@ const _: () = assert!(
 );
 const _: () = assert!(
     pack_header_with_gaussian_params(31, 3, 15, 3, 15, 3)
-        & (COMPOSITE_ORIGINAL_MASK | HAS_COLOR_MATRIX_MASK | HAS_LENS_MASK)
+        & (COMPOSITE_ORIGINAL_MASK | HAS_COLOR_MATRIX_MASK | HAS_LENS_MASK | HAS_GLASS_MASK)
         == 0,
-    "Gaussian filter parameters overlap the has_color_matrix or has_lens bit"
+    "Gaussian filter parameters overlap the has_color_matrix, has_lens or has_glass bit"
 );
 
 const _: () = assert!(
@@ -119,6 +122,8 @@ pub(crate) mod pass_kind {
     pub(crate) const COLOR_MATRIX: u32 = 13;
     /// PATCH(diaryx): refract the source through the filter's lens.
     pub(crate) const LENS: u32 = 14;
+    /// PATCH(diaryx): draw the filter's lens as a material of glass over the source.
+    pub(crate) const GLASS: u32 = 15;
 }
 
 pub(crate) fn edge_mode_to_gpu(mode: EdgeMode) -> u32 {
@@ -426,6 +431,53 @@ pub struct Lens {
     /// The panes joined into one body. Without it there is one pane, the layer's clip is
     /// its outline, and the lens only bends what the clip shows.
     pub meld: Option<Meld>,
+    /// What the glass is made of, in place of all the above but `panes`, whose tints it does not
+    /// draw, and `meld`'s `smooth`. Such a lens draws the glass, its outline and its shadow
+    /// itself, as one that melds does.
+    pub material: Option<Material>,
+}
+
+/// PATCH(diaryx): a material of glass, every number its pass draws with, resolved for the size
+/// of the glass by whoever asks for it (blitz-paint's `glass_material.rs`, from iOS 26's as
+/// UiUi records it). Lengths are in the units of the layer, as [`Lens`]'s are. In texels:
+///
+/// ```text
+/// 0  bend inward: amount, depth       bend outward: amount, depth
+/// 1  frost: darkens  lightens  covers      what shows of the outward bend
+/// 2  blur: deviation  in the middle  near the edge  how far in the middle is
+/// 3  the face, a 3x4 matrix, in three rows
+/// 6  most luminance   one CSS pixel   the hairline's bias   the cosine of its spread
+/// 7  bleed: reach  opacity  by luminance(0|1)      the grey under a clear backdrop
+/// 8  the bleed's face, in three rows
+/// 11 ring: width  blur  offset down  opacity
+/// 12 how far the ring keeps inside    shadow: opacity  radius  offset down
+/// 13 light: opacity   the cosines of its spread and its glow's       ovalization
+/// 14 aberration: amount  cosine and sine of its way     how far in it runs
+/// 15 shadow inside: radius  offset down  opacity    the hairline's width
+/// 16 the hairline's amount      frosted(0|1)      the bleed's blur
+/// 17 (the panes, and how near they join: the lens's own)
+/// ```
+///
+/// Where it is frosted the backdrop filter before it is that frost, a blur, and the pass reads
+/// the backdrop as it was besides.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Material(pub [f32; Self::LEN]);
+
+impl Material {
+    /// How many numbers a material is.
+    pub const LEN: usize = 72;
+
+    /// Which of them are lengths.
+    const LENGTHS: [usize; 18] = [
+        0, 1, 2, 3, 8, 11, 25, 28, 44, 45, 46, 50, 51, 56, 59, 60, 61, 66,
+    ];
+
+    fn scaled(mut self, scale: f32) -> Self {
+        for at in Self::LENGTHS {
+            self.0[at] *= scale;
+        }
+        self
+    }
 }
 
 /// PATCH(diaryx): one pane of a [`Lens`].
@@ -470,6 +522,11 @@ impl Lens {
         reason = "a reach in pixels, saturated"
     )]
     pub(crate) fn reach(&self) -> u16 {
+        if let Some(Material(m)) = &self.material {
+            // What the bleed and the last of the edge are taken from, no further than is worth
+            // reading: past it they read the edge of what was.
+            return m[2].max(m[28] + m[66]).clamp(0.0, 64.0 * m[25]).ceil() as u16;
+        }
         self.rim.max(self.bleed).max(0.0).ceil() as u16
     }
 
@@ -506,6 +563,7 @@ impl Lens {
                 shadow_blur: meld.shadow_blur * scale,
                 ..meld
             }),
+            material: self.material.map(|material| material.scaled(scale)),
         }
     }
 }
@@ -526,9 +584,14 @@ impl Lens {
 /// 11 the second pane, and so on
 /// ```
 ///
-/// Keep in sync with `apply_lens` in `filter.wesl`!
+/// A lens with a [`Material`] is that table and then its panes, each a rectangle and a radius.
+///
+/// Keep in sync with `apply_lens` and `apply_glass` in `filter.wesl`!
 #[derive(Debug, Clone)]
-pub(crate) struct GpuLens(Vec<GpuFilterData>);
+pub(crate) struct GpuLens {
+    records: Vec<GpuFilterData>,
+    is_material: bool,
+}
 
 impl GpuLens {
     /// The texel, counted from the lens's first, of its first pane.
@@ -549,6 +612,28 @@ impl GpuLens {
             shadow_blur: 0.0,
             shadow: [0.0; 4],
         });
+        let rect = |pane: &Pane| {
+            [
+                (pane.rect.x0 - ox) as f32,
+                (pane.rect.y0 - oy) as f32,
+                (pane.rect.x1 - ox) as f32,
+                (pane.rect.y1 - oy) as f32,
+            ]
+        };
+        if let Some(Material(values)) = &lens.material {
+            let mut texels: Vec<[f32; 4]> = values.as_chunks::<4>().0.to_vec();
+            if let Some(body) = texels.last_mut() {
+                *body = [panes.len() as f32, meld.smooth, 0.0, 0.0];
+            }
+            for pane in panes {
+                texels.push(rect(pane));
+                texels.push([pane.radius, 0.0, 0.0, 0.0]);
+            }
+            return Self {
+                records: Self::records(texels),
+                is_material: true,
+            };
+        }
         let melds = if lens.meld.is_some() { 1.0 } else { 0.0 };
         let mut texels: Vec<[f32; 4]> = alloc::vec![
             [lens.bezel, lens.refraction, lens.highlight, lens.dispersion],
@@ -564,28 +649,28 @@ impl GpuLens {
         ];
         texels.resize(Self::PANES_TEXEL, [0.0; 4]);
         for pane in panes {
-            texels.push([
-                (pane.rect.x0 - ox) as f32,
-                (pane.rect.y0 - oy) as f32,
-                (pane.rect.x1 - ox) as f32,
-                (pane.rect.y1 - oy) as f32,
-            ]);
+            texels.push(rect(pane));
             texels.push([pane.radius, 0.0, 0.0, 0.0]);
             texels.push(pane.tint);
         }
-        // Whole records.
+        Self {
+            records: Self::records(texels),
+            is_material: false,
+        }
+    }
+
+    /// `texels` in whole records.
+    fn records(mut texels: Vec<[f32; 4]>) -> Vec<GpuFilterData> {
         let per_record = FILTER_SIZE_BYTES / BYTES_PER_TEXEL;
         texels.resize(texels.len().next_multiple_of(per_record), [0.0; 4]);
-        Self(
-            texels
-                .chunks_exact(per_record)
-                .map(|record| {
-                    let record: [[f32; 4]; FILTER_SIZE_BYTES / BYTES_PER_TEXEL] =
-                        record.try_into().unwrap();
-                    bytemuck::cast(record)
-                })
-                .collect(),
-        )
+        texels
+            .chunks_exact(per_record)
+            .map(|record| {
+                let record: [[f32; 4]; FILTER_SIZE_BYTES / BYTES_PER_TEXEL] =
+                    record.try_into().unwrap();
+                bytemuck::cast(record)
+            })
+            .collect()
     }
 }
 
@@ -655,10 +740,17 @@ impl GpuFilterData {
         self.data[0] & HAS_LENS_MASK != 0
     }
 
+    /// PATCH(diaryx): whether that lens is a material of glass.
+    pub(crate) fn has_glass(&self) -> bool {
+        self.data[0] & HAS_GLASS_MASK != 0
+    }
+
     pub(crate) fn needs_copy_pass(&self) -> bool {
         // For drop shadows, we need to retain the original rendered layer because in the end
         // we need to composite it _on top_ of the actual shadow.
-        self.filter_type() == filter_type::DROP_SHADOW && self.composite_original()
+        (self.filter_type() == filter_type::DROP_SHADOW && self.composite_original())
+            // PATCH(diaryx): frosted glass shows the backdrop as it was, too.
+            || (self.has_glass() && self.filter_type() == filter_type::GAUSSIAN_BLUR)
     }
 }
 
@@ -780,7 +872,11 @@ impl FilterPassPlan {
             // PATCH(diaryx): the lens bends what the filter's own passes made, and the color
             // matrix then tints the glass, its light with it.
             if filter.gpu_filter.has_lens() {
-                builder.emit(pass_kind::LENS);
+                builder.emit(if filter.gpu_filter.has_glass() {
+                    pass_kind::GLASS
+                } else {
+                    pass_kind::LENS
+                });
             }
             if filter.gpu_filter.has_color_matrix() {
                 builder.emit(pass_kind::COLOR_MATRIX);
@@ -1013,15 +1109,18 @@ impl FilterContext {
         if matrix.is_some() {
             data.data[0] |= HAS_COLOR_MATRIX_MASK;
         }
-        if lens.is_some() {
+        if let Some(lens) = &lens {
             data.data[0] |= HAS_LENS_MASK;
+            if lens.is_material {
+                data.data[0] |= HAS_GLASS_MASK;
+            }
         }
         self.filters.push(data);
         if let Some(matrix) = matrix {
             self.filters.extend(GpuColorMatrix::new(&matrix).records());
         }
         if let Some(lens) = lens {
-            self.filters.extend(lens.0);
+            self.filters.extend(lens.records);
         }
 
         PreparedGpuFilter { data_offset, data }
@@ -1467,6 +1566,7 @@ mod tests {
             bleed: 4.0,
             shade: 0.3,
             meld: None,
+            material: None,
         }
     }
 
@@ -1519,7 +1619,7 @@ mod tests {
             shadow_blur: 18.0,
             shadow: [0.0, 0.0, 0.0, 0.2],
         });
-        let stored = GpuLens::new(&lens, (0, 0)).0;
+        let stored = GpuLens::new(&lens, (0, 0)).records;
         // The header's two records, and three of panes: three panes of three texels each.
         assert_eq!(stored.len(), 5);
         let stored = texels(&stored);
@@ -1534,7 +1634,7 @@ mod tests {
     fn a_lens_draws_no_more_panes_than_it_has_room_for() {
         let mut lens = lens();
         lens.panes = alloc::vec![lens.panes[0]; Lens::MAX_PANES + 5];
-        let stored = GpuLens::new(&lens, (0, 0)).0;
+        let stored = GpuLens::new(&lens, (0, 0)).records;
         assert_eq!(texels(&stored)[1][1], Lens::MAX_PANES as f32);
         assert_eq!(stored.len(), 2 + Lens::MAX_PANES * 3 / 4);
     }
@@ -1559,6 +1659,46 @@ mod tests {
         let at = |kind: u32| kinds.iter().rposition(|&k| k == kind);
         assert!(at(pass_kind::BLUR_V) < at(pass_kind::LENS), "{kinds:?}");
         assert!(at(pass_kind::LENS) < at(pass_kind::COLOR_MATRIX), "{kinds:?}");
+    }
+
+    /// A material's numbers come first, then how many panes there are, then the panes, two
+    /// texels each.
+    #[test]
+    fn a_material_is_stored_whole_with_its_panes_after_it() {
+        let mut lens = lens();
+        let mut values = [0.0; 72];
+        values[0] = 7.0;
+        values[67] = 9.0;
+        lens.material = Some(Material(values));
+        let stored = GpuLens::new(&lens, (4, 8));
+        assert!(stored.is_material);
+        let stored = texels(&stored.records);
+        assert_eq!((stored[0][0], stored[16][3]), (7.0, 9.0));
+        assert_eq!(stored[17][0], 1.0);
+        assert_eq!(stored[18], [6.0, 12.0, 106.0, 52.0]);
+        assert_eq!(stored[19][0], 20.0);
+    }
+
+    /// The glass is drawn after its frost.
+    #[test]
+    fn a_material_is_drawn_over_the_blur_it_frosts_with() {
+        let mut lens = lens();
+        lens.material = Some(Material([0.0; 72]));
+        let mut context = FilterContext::default();
+        let prepared = context.push_with_lens(
+            Some(&filter_data([blur_primitive()])),
+            Some(GpuLens::new(&lens, (0, 0))),
+        );
+        let mut plan = FilterPassPlan::default();
+        plan.init([filter_op(prepared.data, 0)], SizeU16::new(64));
+        let kinds: Vec<u32> = step_layout(&plan)
+            .into_iter()
+            .map(|step| step[0].1)
+            .collect();
+        let at = |kind: u32| kinds.iter().rposition(|&k| k == kind);
+        assert!(at(pass_kind::BLUR_V).is_some(), "{kinds:?}");
+        assert!(at(pass_kind::BLUR_V) < at(pass_kind::GLASS), "{kinds:?}");
+        assert_eq!(at(pass_kind::LENS), None, "{kinds:?}");
     }
 
     #[test]

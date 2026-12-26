@@ -74,24 +74,31 @@ pub(crate) fn convert_filter_effect(effect: &FilterEffect) -> Option<FilterPrimi
 /// then for each pane: x0 y0 x1 y1 radius  tint(r g b a)
 /// ```
 ///
-/// in the coordinates of the layer, colors premultiplied. `convert_filter` skips the step, as
+/// in the coordinates of the layer, colors premultiplied. One of no columns and a row is a
+/// material of glass (`vello_gpu::Material`): its numbers, how near its panes join, then each
+/// pane as above. `convert_filter` skips the step, as
 /// it skips any convolution.
 pub(crate) fn backdrop_lens(backdrop_filter: &Filter) -> Option<vello_gpu::Lens> {
     const HEADER: usize = 16;
     const PANE: usize = 9;
-    let values = backdrop_filter
+    let (values, is_material) = backdrop_filter
         .nodes()
         .iter()
         .find_map(|node| match &node.effect {
-            FilterEffect::ConvolveMatrix(kernel) if kernel.columns == 0 && kernel.rows == 0 => {
-                Some(&kernel.values)
+            FilterEffect::ConvolveMatrix(kernel) if kernel.columns == 0 && kernel.rows <= 1 => {
+                Some((&kernel.values, kernel.rows == 1))
             }
             _ => None,
         })?;
-    if values.len() < HEADER + PANE {
+    let header = if is_material {
+        vello_gpu::Material::LEN + 1
+    } else {
+        HEADER
+    };
+    if values.len() < header + PANE {
         return None;
     }
-    let panes = values[HEADER..]
+    let panes = values[header..]
         .chunks_exact(PANE)
         .map(|pane| vello_gpu::Pane {
             rect: kurbo::Rect::new(
@@ -104,6 +111,26 @@ pub(crate) fn backdrop_lens(backdrop_filter: &Filter) -> Option<vello_gpu::Lens>
             tint: [pane[5], pane[6], pane[7], pane[8]],
         })
         .collect();
+    if is_material {
+        let (material, rest) = values.split_first_chunk()?;
+        return Some(vello_gpu::Lens {
+            panes,
+            refraction: 0.0,
+            bezel: 0.0,
+            highlight: 0.0,
+            dispersion: 0.0,
+            rim: 0.0,
+            bleed: 0.0,
+            shade: 0.0,
+            meld: Some(vello_gpu::Meld {
+                smooth: rest[0],
+                shadow_offset: (0.0, 0.0),
+                shadow_blur: 0.0,
+                shadow: [0.0; 4],
+            }),
+            material: Some(vello_gpu::Material(*material)),
+        });
+    }
     Some(vello_gpu::Lens {
         panes,
         refraction: values[0],
@@ -119,6 +146,7 @@ pub(crate) fn backdrop_lens(backdrop_filter: &Filter) -> Option<vello_gpu::Lens>
             shadow_blur: values[11],
             shadow: [values[12], values[13], values[14], values[15]],
         }),
+        material: None,
     })
 }
 

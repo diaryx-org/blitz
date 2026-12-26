@@ -309,6 +309,364 @@ fn apply_lens(
     return color * coverage + shadow * (1.0 - coverage);
 }
 
+// PATCH(diaryx): the source seen through a material of glass, after the filter's own passes.
+//
+// The optics below are IPR's (https://github.com/ktiays/IPR, `Glass.wgsl`, `SDFElement.wgsl` and
+// `SDFEffect.wgsl`; MIT, copyright (c) 2025-2026 ktiays: LICENSE-IPR in this crate), cut to one
+// pass over one blur where IPR reads any blur from mipmaps.
+const PASS_GLASS: u32 = 15u;
+
+// The texel, counted from a material's first, of its first pane, and how many each takes. Keep in
+// sync with `Material` and `GpuLens` in vello_gpu/src/filter.rs.
+const GLASS_PANES_TEXEL: u32 = 18u;
+const GLASS_PANE_TEXELS: u32 = 2u;
+
+const GLASS_LUMA: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
+
+fn glass_texel(texel_offset: u32, index: u32) -> vec4<f32> {
+    return bitcast<vec4<f32>>(load_filter_texel(texel_offset, index));
+}
+
+/// A rounded rectangle whose corners turn as iOS's do, more slowly than a circle's: how far
+/// `p`, from its middle, is outside it, and which way is out.
+fn glass_pane(p: vec2<f32>, half_size: vec2<f32>, radius: f32) -> vec3<f32> {
+    // How much further along the edge than its radius such a corner begins.
+    let expansion = 1.51639;
+    let inset = expansion - 1.0;
+    let extent = max(radius, 0.01) * expansion;
+    // Where a side has no room for that, its corners are a circle's: a capsule's.
+    let blend = clamp(expansion / inset - (expansion / inset) * half_size / extent, vec2<f32>(0.0), vec2<f32>(1.0));
+    let from_corner = abs(p) - half_size;
+    let q = from_corner + mix(extent, max(radius, 0.01), max(blend.x, blend.y));
+    let u = max(vec2<f32>(0.0), (from_corner + extent) / extent);
+    let size = length(u);
+    let high = max(u.x, u.y);
+    let t = select(0.0, clamp(min(u.x, u.y) / max(high, 1.0e-6), 0.0, 1.0), high > 0.0);
+    let quartic = (((-0.5398552 * t + 1.8142069) * t - 1.9336953) * t + 0.3369532) * t + 0.4460091;
+    let slow = size + 1.0 - 1.0 / (1.0 - t * t * clamp(size, 0.0, 1.0) * quartic);
+    let circle = length(max(expansion * u - inset, vec2<f32>(0.0))) / expansion + 1.0 - 1.0 / expansion;
+    let along = mix(vec2<f32>(slow), vec2<f32>(circle), blend);
+    let side = select(-1.0, 1.0, u.y > u.x);
+    let contour = mix(along.x, along.y, clamp(0.5 - side + side * t, 0.0, 1.0)) - 1.0;
+    let distance = min(max(q.x, q.y), 0.0) + extent * contour;
+
+    let beyond = max(vec2<f32>(0.0), q);
+    var outward = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), q.x > q.y);
+    if dot(beyond, beyond) > 0.0 {
+        outward = normalize(beyond);
+    }
+    return vec3<f32>(distance, outward * select(vec2<f32>(-1.0), vec2<f32>(1.0), p >= vec2<f32>(0.0)));
+}
+
+/// Where `pos` is in the glass, the union of its panes, smoothed as `lens_field`'s is: how far
+/// outside it, and which way is out.
+fn glass_field(texel_offset: u32, at: u32, pos: vec2<f32>, ovalization: f32) -> vec3<f32> {
+    let body = glass_texel(texel_offset, at + 17u);
+    let count = u32(body.x);
+    var field = vec3<f32>(1.0e9, 0.0, 1.0);
+    for (var i = 0u; i < count; i++) {
+        let pane = at + GLASS_PANES_TEXEL + GLASS_PANE_TEXELS * i;
+        let rect = glass_texel(texel_offset, pane);
+        let half_size = (rect.zw - rect.xy) * 0.5;
+        let p = pos - rect.xy - half_size;
+        let radius = min(glass_texel(texel_offset, pane + 1u).x, min(half_size.x, half_size.y));
+        var there = glass_pane(p, half_size, radius);
+        // A large pane bends toward its middle, as an ellipse would, more than off its sides.
+        let oval = vec2<f32>(p.x, half_size.x * p.y / max(half_size.y, 0.001));
+        if ovalization > 0.0 && dot(oval, oval) > 0.0001 {
+            let turned = mix(there.yz, normalize(oval), ovalization);
+            there = vec3<f32>(there.x, turned / max(length(turned), 0.0001));
+        }
+        if i == 0u {
+            field = there;
+        } else if body.y > 0.001 {
+            let h = clamp(0.5 + 0.5 * (there.x - field.x) / body.y, 0.0, 1.0);
+            let joined = mix(there, field, h);
+            field = vec3<f32>(joined.x - body.y * h * (1.0 - h), joined.yz);
+        } else if there.x < field.x {
+            field = there;
+        }
+    }
+    return vec3<f32>(field.x, field.yz / max(length(field.yz), 0.0001));
+}
+
+/// How far a bevel `height` deep, a quarter of a circle, moves what is under it, `depth` inside
+/// its edge, where at the edge it moves it by `amount`.
+fn glass_bevel(depth: f32, amount: f32, height: f32) -> f32 {
+    if amount == 0.0 || height <= 0.0 {
+        return 0.0;
+    }
+    let u = clamp(depth / height, 0.0, 1.0);
+    return amount * (1.0 - sqrt(max(0.0, u * (2.0 - u))));
+}
+
+/// The share of a blurred edge's shadow left `z` past it.
+fn glass_falloff(z: f32) -> f32 {
+    let x = min(abs(z), 2.0);
+    let t = 1.0 / (1.0 + 0.3275911 * x);
+    let tail = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592)
+        * t * exp(-x * x);
+    return clamp(0.5 - 0.5023498 * select(tail - 1.0, 1.0 - tail, z >= 0.0), 0.0, 1.0);
+}
+
+/// `color` over the grey glass stands on, so that glass over nothing is not black.
+fn glass_solid(color: vec4<f32>, beneath: f32) -> vec3<f32> {
+    return color.rgb + vec3<f32>(beneath * (1.0 - color.a));
+}
+
+/// The backdrop at `coord` as the page drew it. Where the source is a blur of it, the copy kept
+/// from before, read by hand: that texture has no sampler of its own.
+fn glass_sharp(
+    source_origin: vec2<u32>,
+    source_size: vec2<u32>,
+    original_origin: vec2<u32>,
+    frosted: bool,
+    coord: vec2<f32>,
+    beneath: f32,
+) -> vec3<f32> {
+    if !frosted {
+        return glass_solid(sample_source_linear(source_origin, source_size, coord), beneath);
+    }
+    let last = vec2<f32>(source_size) - vec2<f32>(1.0);
+    let there = clamp(coord - vec2<f32>(0.5), vec2<f32>(0.0), last);
+    let low = floor(there);
+    let part = there - low;
+    let a = vec2<i32>(original_origin) + vec2<i32>(low);
+    let b = vec2<i32>(original_origin) + vec2<i32>(min(low + vec2<f32>(1.0), last));
+    let above = mix(textureLoad(original_texture, a, 0), textureLoad(original_texture, vec2<i32>(b.x, a.y), 0), part.x);
+    let below = mix(textureLoad(original_texture, vec2<i32>(a.x, b.y), 0), textureLoad(original_texture, b, 0), part.x);
+    return glass_solid(mix(above, below, part.y), beneath);
+}
+
+/// The backdrop at `coord`, blurred by `deviation`: the frost where that is near what it is
+/// blurred by, and a few points of the page itself where it is less.
+fn glass_blurred(
+    source_origin: vec2<u32>,
+    source_size: vec2<u32>,
+    original_origin: vec2<u32>,
+    frosted: bool,
+    coord: vec2<f32>,
+    beneath: f32,
+    deviation: f32,
+    point: f32,
+) -> vec3<f32> {
+    let soft = select(0.0, smoothstep(1.5, 6.0, deviation / point), frosted);
+    var frost = vec3<f32>(0.0);
+    if soft > 0.0 {
+        frost = glass_solid(sample_source_linear(source_origin, source_size, coord), beneath);
+        if soft >= 1.0 {
+            return frost;
+        }
+    }
+    var near = glass_sharp(source_origin, source_size, original_origin, frosted, coord, beneath);
+    if deviation > 0.4 {
+        var total = 1.0;
+        for (var i = 0; i < 8; i++) {
+            let turn = 2.3999632 * f32(i);
+            let r = sqrt((f32(i) + 0.5) / 8.0) * 1.8;
+            let weight = exp(-0.5 * r * r) * 1.6;
+            let to = coord + vec2<f32>(cos(turn), sin(turn)) * r * deviation;
+            near += weight * glass_sharp(source_origin, source_size, original_origin, frosted, to, beneath);
+            total += weight;
+        }
+        near /= total;
+    }
+    return mix(near, frost, soft);
+}
+
+fn glass_matrix(texel_offset: u32, first: u32, color: vec3<f32>) -> vec3<f32> {
+    let c = vec4<f32>(color, 1.0);
+    return vec3<f32>(
+        dot(c, glass_texel(texel_offset, first)),
+        dot(c, glass_texel(texel_offset, first + 1u)),
+        dot(c, glass_texel(texel_offset, first + 2u)),
+    );
+}
+
+/// What the glass makes of a color under it: its brightest held down to the material's most
+/// luminance, then its contrast, saturation and fill.
+fn glass_face(texel_offset: u32, at: u32, color: vec3<f32>, most: f32) -> vec3<f32> {
+    let luma = max(dot(color, GLASS_LUMA), 0.0);
+    let held = select(most / max(most + (1.0 - most) * luma, 0.000001), 1.0, most >= 0.9999);
+    return glass_matrix(texel_offset, at + 3u, color * held);
+}
+
+/// One light on the edge, `height` deep, from the way `facing` (1) of it: `spread` is the cosine
+/// of how far round it reaches, and `bias` how much it is held to its middle. `steps` for a
+/// line, without for a glow.
+fn glass_light(depth: f32, height: f32, facing: f32, spread: f32, bias: f32, steps: bool) -> f32 {
+    if depth <= -1.0 || height <= 0.0001 {
+        return 0.0;
+    }
+    let t = clamp(depth / height, 0.0, 1.0);
+    let radial = select(1.0 - t, mix(select(0.0, 1.0, t < 1.0), 1.0 - t, 0.75), steps);
+    let lobe = radial
+        * clamp(depth + 0.5, 0.0, 1.0)
+        * clamp(height - depth + 0.5, 0.0, 1.0)
+        * clamp((facing - spread) / max(1.0 - spread, 0.0001), 0.0, 1.0);
+    return lobe / max((1.0 - lobe) * bias + 1.0, 0.0001);
+}
+
+/// PATCH(diaryx): a material of glass (`Material` in vello_gpu/src/filter.rs) over the backdrop.
+/// The source is the backdrop, or the frost, a wide blur of it, where the material has one.
+/// It draws the whole of the glass, its shadow and the hairline round it, and nothing elsewhere,
+/// to be drawn over the backdrop it was read from.
+fn apply_glass(
+    texel_offset: u32,
+    source_origin: vec2<u32>,
+    source_size: vec2<u32>,
+    original_origin: vec2<u32>,
+    rel_coord: vec2<f32>,
+) -> vec4<f32> {
+    let header = load_filter_texel(texel_offset, 0u).x;
+    let at = COLOR_MATRIX_TEXEL + select(0u, 8u, (header & HAS_COLOR_MATRIX_BIT) != 0u);
+    let bend = glass_texel(texel_offset, at);
+    let fill = glass_texel(texel_offset, at + 1u);
+    let blur = glass_texel(texel_offset, at + 2u);
+    let tone = glass_texel(texel_offset, at + 6u);
+    let bleed = glass_texel(texel_offset, at + 7u);
+    let ring = glass_texel(texel_offset, at + 11u);
+    let shadow = glass_texel(texel_offset, at + 12u);
+    let light = glass_texel(texel_offset, at + 13u);
+    let aberration = glass_texel(texel_offset, at + 14u);
+    let inner = glass_texel(texel_offset, at + 15u);
+    let more = glass_texel(texel_offset, at + 16u);
+    let frosted = more.y > 0.5;
+    let point = tone.y;
+    let beneath = bleed.w;
+
+    let pos = rel_coord + vec2<f32>(0.5);
+    let field = glass_field(texel_offset, at, pos, light.w);
+    let distance = field.x;
+    let outward = field.yz;
+    let depth = -distance;
+    let coverage = clamp(depth + 0.5, 0.0, 1.0);
+
+    // The hairline just outside the edge, strongest where the edge faces sideways.
+    var hairline = 0.0;
+    if inner.w > 0.0 && coverage < 1.0 && depth > -inner.w - 1.0 {
+        let lobe = clamp((abs(outward.x) - tone.w) / max(1.0 - tone.w, 0.000001), 0.0, 1.0);
+        hairline = (1.0 - coverage) * clamp(inner.w + depth + 0.5, 0.0, 1.0) * pow(lobe, 1.0 + more.x);
+    }
+    var ringed = 0.0;
+    if ring.w > 0.0 && (coverage > 0.0 || shadow.x < 1.0) {
+        let from_ring = glass_field(texel_offset, at, pos - vec2<f32>(0.0, ring.z), 0.0).x / max(ring.y, 0.001);
+        let band = glass_falloff(from_ring * 0.70710678)
+            - glass_falloff((from_ring + ring.x / max(ring.y, 0.001)) * 0.70710678);
+        ringed = ring.w * clamp(band, 0.0, 1.0) * mix(1.0, coverage, shadow.x);
+    }
+    var out = vec4<f32>(0.0);
+    if shadow.y > 0.0 && coverage < 1.0 {
+        let from_shadow = glass_field(texel_offset, at, pos - vec2<f32>(0.0, shadow.w), 0.0).x;
+        out.a = shadow.y * glass_falloff(from_shadow / max(shadow.z, 0.001));
+    }
+    if coverage <= 0.0 && out.a + hairline + ringed < 0.001 {
+        return vec4<f32>(0.0);
+    }
+
+    if coverage > 0.0 {
+        // What shows through, bent toward the middle and blurred, most at the edge.
+        let shift = -glass_bevel(depth, bend.x, bend.y);
+        let from_edge = -(distance + shift);
+        var share = blur.y;
+        if from_edge < point {
+            share = mix(0.75, blur.z, clamp(from_edge / point, 0.0, 1.0));
+        } else if from_edge < blur.w {
+            share = mix(blur.z, blur.y, (from_edge - point) / max(blur.w - point, 0.001));
+        }
+        let seen = pos + outward * shift;
+        var face = glass_blurred(
+            source_origin, source_size, original_origin, frosted, seen, beneath, blur.x * share, point,
+        );
+        if aberration.x > 0.0 && depth < aberration.w {
+            // Colors part along the edge, more toward it.
+            let along = vec2<f32>(-outward.y, outward.x) * aberration.y + outward * aberration.z;
+            var parted = vec3<f32>(0.0);
+            for (var i = -2; i <= 2; i++) {
+                let s = f32(i) * 0.5;
+                let weight = select(
+                    select(vec3<f32>(0.35, 0.25, 0.0), vec3<f32>(0.65, 0.0, 0.0), i == 2),
+                    select(
+                        select(vec3<f32>(0.0, 0.25, 0.35), vec3<f32>(0.0, 0.0, 0.65), i == -2),
+                        vec3<f32>(0.0, 0.5, 0.0),
+                        i == 0,
+                    ),
+                    i <= 0,
+                );
+                parted += weight * glass_sharp(
+                    source_origin, source_size, original_origin, frosted, seen + along * (aberration.x * s), beneath,
+                );
+            }
+            face = mix(face, parted, clamp(1.0 - depth / aberration.w, 0.0, 1.0));
+        }
+        if frosted {
+            let frost = glass_solid(sample_source_linear(source_origin, source_size, pos), beneath);
+            let toned = fill.y * max(face, frost) + fill.x * min(face, frost) + (1.0 - fill.x - fill.y) * face;
+            face = mix(toned, frost, fill.z);
+        }
+        // The last of the edge shows what is outside.
+        if fill.w > 0.0 && depth < point {
+            let line = 1.0 - smoothstep(0.0, point, depth);
+            let outside = pos + outward * glass_bevel(depth, bend.z, bend.w);
+            face = mix(
+                face,
+                glass_blurred(
+                    source_origin, source_size, original_origin, frosted, outside, beneath, blur.x * 0.75, point,
+                ),
+                fill.w * line,
+            );
+        }
+        face = glass_face(texel_offset, at, face, tone.x);
+        // The color round the glass, most in its bright parts by day and its dark ones by night.
+        if bleed.y > 0.0 {
+            let center = pos + outward * glass_bevel(depth, bleed.x, bleed.x);
+            var around = glass_solid(sample_source_linear(source_origin, source_size, center), beneath);
+            for (var i = 0; i < 6; i++) {
+                let turn = 1.0471976 * f32(i);
+                let to = center + vec2<f32>(cos(turn), sin(turn)) * more.z;
+                around += glass_solid(sample_source_linear(source_origin, source_size, to), beneath);
+            }
+            let luma = clamp(dot(face, GLASS_LUMA), 0.0, 1.0);
+            let weight = select(1.0 - luma, luma, bleed.z > 0.5);
+            face = mix(
+                face,
+                glass_matrix(texel_offset, at + 8u, around / 7.0),
+                weight * weight * weight * bleed.y,
+            );
+        }
+        if inner.z > 0.0 {
+            let from_inner = glass_field(texel_offset, at, pos - vec2<f32>(0.0, inner.y), 0.0).x;
+            face *= 1.0 - inner.z * (1.0 - glass_falloff(from_inner / max(inner.x * 1.4142136, 0.001)));
+        }
+        out = mix(out, vec4<f32>(face, 1.0), coverage);
+    }
+    out = vec4<f32>(out.rgb * (1.0 - ringed), out.a + (1.0 - out.a) * ringed);
+
+    if hairline > 0.001 {
+        // A little of the glass's own tone past its edge, darkened.
+        let backdrop = glass_sharp(source_origin, source_size, original_origin, frosted, pos, beneath);
+        let toned = mix(backdrop, glass_face(texel_offset, at, backdrop, tone.x), hairline);
+        let lit = (toned * (1.0 - out.a) + out.rgb) * exp(2.0 * tone.z * hairline);
+        let alpha = out.a + (1.0 - out.a) * hairline;
+        out = vec4<f32>(lit - (1.0 - alpha) * backdrop, alpha);
+    }
+
+    // The light inside the edge, from the top, and its fill from the bottom: a line, and a glow
+    // under it, that brighten and deepen the color they fall on.
+    if light.x > 0.0 && coverage > 0.0 && depth < 8.0 * point + 1.0 {
+        var lit = 0.0;
+        for (var i = 0; i < 2; i++) {
+            let facing = outward.y * select(1.0, -1.0, i == 0);
+            lit += glass_light(depth, point, facing, light.y, 0.0, true)
+                + glass_light(depth, 8.0 * point, facing, light.z, 11.333333, false);
+        }
+        let straight = out.rgb / max(out.a, 0.0001);
+        let bright = min(1.1765 * straight + (0.912 - 1.1765) * dot(straight, GLASS_LUMA) + 0.147, vec3<f32>(1.0));
+        out = vec4<f32>(mix(straight, bright, clamp(lit, 0.0, 1.0) * light.x) * out.a, out.a);
+    }
+    return vec4<f32>(clamp(out.rgb, vec3<f32>(0.0), vec3<f32>(out.a)), out.a);
+}
+
 // Keep in sync with FILTER_ATLAS_PADDING in vello_gpu/src/filter.rs.
 const FILTER_ATLAS_PADDING: u32 = 6u;
 
@@ -324,7 +682,9 @@ const FILTER_ATLAS_PADDING: u32 = 6u;
 //                  record), only read on the CPU side.
 //   bit  [21]    = has_lens (PATCH(diaryx): a lens follows the filter's own record and its
 //                  color matrix), only read on the CPU side.
-//   bits [22:32] = reserved for future use
+//   bit  [22]    = has_glass (PATCH(diaryx): that lens is a material, for `PASS_GLASS`), only
+//                  read on the CPU side.
+//   bits [23:32] = reserved for future use
 
 fn load_filter_texel(texel_offset: u32, texel_index: u32) -> vec4<u32> {
     let w = textureDimensions(filter_data).x;
@@ -614,6 +974,9 @@ fn fs_main(
         }
         case PASS_LENS {
             return apply_lens(filter_data_offset, source_origin, source_size, rel_coord);
+        }
+        case PASS_GLASS {
+            return apply_glass(filter_data_offset, source_origin, source_size, original_origin, rel_coord);
         }
         // Shouldn't be reached.
         default { return vec4<f32>(0.0); }

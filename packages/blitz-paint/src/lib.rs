@@ -8,6 +8,7 @@ mod color;
 mod debug_overlay;
 mod filters;
 mod glass;
+mod glass_material;
 mod gradient;
 mod kurbo_css;
 mod layers;

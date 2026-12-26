@@ -16,6 +16,7 @@ use crate::color::{Color, ToColorColor};
 use crate::debug_overlay::render_debug_overlay;
 use crate::filters::{convert_filters, filter_effects};
 use crate::glass::{self, Glass, Meld, Pane};
+use crate::glass_material::Material;
 use crate::kurbo_css::NonUniformRoundedRectRadii;
 use crate::layers::LayerManager;
 use crate::sizing::compute_object_fit;
@@ -345,10 +346,14 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
         // The glass is the first pane's.
         let first_styles = first?.primary_styles()?;
-        let glass = Glass::parse(
-            &glass::custom_property(&first_styles, "blitz-glass")?,
-            self.scale,
-        )?;
+        let named = glass::custom_property(&first_styles, "blitz-glass")?;
+        // Two panes join when they are nearer than the property's length: the smooth union
+        // the renderer draws closes a gap of half its smoothing.
+        let smooth = 2.0 * smooth * self.scale;
+        if let Some(material) = Material::parse(&named) {
+            return glass::material(material, &panes, smooth, self.scale);
+        }
+        let glass = Glass::parse(&named, self.scale)?;
         let mut steps = filter_effects(
             &first_styles.get_effects().backdrop_filter.0,
             &first_styles,
@@ -383,9 +388,6 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             ),
             None => (Vec2::ZERO, 0.0, [0.0; 4]),
         };
-        // Two panes join when they are nearer than the property's length: the smooth union
-        // the renderer draws closes a gap of half its smoothing.
-        let smooth = 2.0 * smooth * self.scale;
         steps.push(glass.effect(
             &panes,
             Some(&Meld {
@@ -770,7 +772,23 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             }
         };
 
-        let paints_own_box = !node.is_inline_with_only_block_children() && !is_glass_pane;
+        // Glass of its own: `--blitz-glass`, set here and not inherited. A material draws the
+        // whole of the box, as a group does its panes'.
+        let own_glass = if is_glass_pane || glass_group.is_some() {
+            None
+        } else {
+            glass::custom_property(&styles, "blitz-glass").filter(|own| {
+                parent_styles
+                    .as_deref()
+                    .and_then(|parent| glass::custom_property(parent, "blitz-glass"))
+                    .as_ref()
+                    != Some(own)
+            })
+        };
+        let own_material = own_glass.as_deref().and_then(Material::parse);
+
+        let paints_own_box =
+            !node.is_inline_with_only_block_children() && !is_glass_pane && own_material.is_none();
 
         cx.draw_outline(scene);
         if paints_own_box {
@@ -809,7 +827,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 .map(Arc::new);
                 // The steps of the backdrop's filter. A pane of a group has none of its own:
                 // the group draws its backdrop.
-                let mut backdrop_steps = if is_glass_pane {
+                let mut backdrop_steps = if is_glass_pane || own_material.is_some() {
                     Vec::new()
                 } else {
                     filter_effects(
@@ -822,32 +840,31 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     )
                 };
                 // Glass the backdrop is seen through, after its filter: a group's children as
-                // one body, or the element's own border box (`--blitz-glass`, set here and
-                // not inherited). A group's backdrop reaches as far as its panes and their
-                // shadow do, wherever its own box is.
+                // one body, or the element's own border box. A group's backdrop reaches as far
+                // as its panes and their shadow do, wherever its own box is, and so does a
+                // material's.
                 let mut glass_clip = None;
                 if let Some((steps, clip)) =
                     glass_group.and_then(|smooth| self.glass_group(node, &styles, smooth))
                 {
                     backdrop_steps = steps;
                     glass_clip = Some(clip);
-                } else if !is_glass_pane
-                    && let Some(own) =
-                        glass::custom_property(&styles, "blitz-glass").filter(|own| {
-                            parent_styles
-                                .and_then(|parent| glass::custom_property(parent, "blitz-glass"))
-                                != Some(own.clone())
-                        })
-                    && let Some(glass) = Glass::parse(&own, self.scale)
-                {
-                    backdrop_steps.push(glass.effect(
-                        &[Pane {
-                            rect: cx.frame.border_box,
-                            radius: smallest_radius(&cx.frame.border_radii),
-                            tint: [0.0; 4],
-                        }],
-                        None,
-                    ));
+                } else if let Some(own) = &own_glass {
+                    let pane = Pane {
+                        rect: cx.frame.border_box,
+                        radius: smallest_radius(&cx.frame.border_radii),
+                        tint: [0.0; 4],
+                    };
+                    if let Some(material) = own_material {
+                        if let Some((steps, clip)) =
+                            glass::material(material, &[pane], 0.0, self.scale)
+                        {
+                            backdrop_steps = steps;
+                            glass_clip = Some(clip);
+                        }
+                    } else if let Some(glass) = Glass::parse(own, self.scale) {
+                        backdrop_steps.push(glass.effect(&[pane], None));
+                    }
                 }
                 let backdrop_filter = (!backdrop_steps.is_empty()).then(|| {
                     Arc::new(anyrender::filters::Filter::linear_list(

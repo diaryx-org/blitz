@@ -35,6 +35,11 @@ the body's tint, edge and shadow. It samples between pixels, through the
 pass's own bilinear sampler, clamped to the source. The 15 tests pass with
 `--features glsl`, so WebGL has the pass too.
 
+And `PASS_GLASS` (15): a material (`apply_glass`), after IPR's `Glass.wgsl`,
+`SDFElement.wgsl` and `SDFEffect.wgsl` (MIT, `LICENSE-IPR`). Its panes have
+continuous corners and meld as a lens's do. What IPR blurs to several strengths
+is here one blur mixed with the sharp backdrop and eight taps of it.
+
 ## When it goes
 
 With `patches/vello_gpu`'s color matrices.
