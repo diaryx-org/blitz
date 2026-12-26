@@ -268,6 +268,7 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
                 hover_node_id = self.handle_pointer_move(event);
                 let mut doc = self.doc.inner_mut();
                 doc.unactive_node();
+                doc.release_stretch(crate::Point::ZERO);
                 capture_end_event = Some(event.clone());
 
                 if event.is_primary && event.is_finger() {

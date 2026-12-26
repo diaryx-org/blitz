@@ -208,8 +208,8 @@ fn a_drag_that_sets_off_across_a_pan_y_element_never_pans() {
         "a drag across a pan-y element scrolled the page"
     );
 
-    // Down, and the page follows the finger up again.
-    let down = scrolled(&[(1.0, 3.0), (2.0, 10.0), (2.0, 40.0), (2.0, 10.0)]);
+    // Down, which stretches the page past its start, and it follows the finger up again.
+    let down = scrolled(&[(1.0, 3.0), (2.0, 10.0), (2.0, 40.0), (2.0, -20.0)]);
     assert!(
         down > 0.0,
         "a drag down a pan-y element did not scroll the page"

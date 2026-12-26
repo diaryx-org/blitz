@@ -514,17 +514,8 @@ impl<Rend: WindowRenderer> View<Rend> {
     fn scroll_wheel_for_frame(&mut self) {
         let frame = self.wheel.tick(self.wheel_now());
         let mut dispatched = false;
-        // What the smoother gives out is its own movement, a frame's worth, and
-        // not the device's gesture: it goes out as `Moved` from an unknown
-        // source, which upstream's axis lock (blitz-dom's `wheel.rs`) passes
-        // through on both axes, as this path scrolled before the lock existed.
-        for delta in frame.deltas() {
-            self.dispatch_wheel(
-                delta,
-                BlitzWheelPhase::Moved,
-                BlitzWheelSource::Unknown,
-                self.wheel_at,
-            );
+        for (delta, phase, source) in frame.events() {
+            self.dispatch_wheel(delta, phase, source, self.wheel_at);
             dispatched = true;
         }
         if dispatched && let Some(waker) = &self.waker {
@@ -1213,7 +1204,8 @@ impl<Rend: WindowRenderer> View<Rend> {
                         self.wheel_at = self.pointer_pos;
                     }
                     let now = self.wheel_now();
-                    self.wheel.push(now, blitz_delta, phase);
+                    let fingers = blitz_source == BlitzWheelSource::Finger;
+                    self.wheel.push(now, blitz_delta, phase, fingers);
                     self.request_redraw();
                 } else {
                     if self.wheel.is_active(self.wheel_now()) {

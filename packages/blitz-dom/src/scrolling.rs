@@ -7,6 +7,7 @@ use style::values::computed::Overflow;
 use stylo_taffy::CopyStyleGetters;
 use web_time::{SystemTime, UNIX_EPOCH};
 
+use crate::overscroll::{Overscroll, Pull};
 use crate::util::Point;
 use crate::{BaseDocument, Node};
 
@@ -105,6 +106,8 @@ pub(crate) struct ScrollRequest {
     /// Whether to abort a smooth scroll in progress. Set for user-initiated scrolls, so that
     /// an animation does not fight the user's input for the rest of its duration.
     pub(crate) interrupt_animation: bool,
+    /// How the scroll stretches the scroller it reaches the end of; `None` stops it there.
+    pub(crate) overscroll: Option<Overscroll>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -177,6 +180,8 @@ impl BaseDocument {
             return;
         }
         let (min, max) = node_scroll_range(node, true);
+        let (min, max) = self.widen_by_stretch(ScrollTarget::Node(node_id), min, max);
+        let node = &self.nodes[node_id];
         let current = *node.scroll_offset();
         let clamped = Point {
             x: current.x.clamp(min.x, max.x),
@@ -189,6 +194,7 @@ impl BaseDocument {
     }
 
     pub(crate) fn reset_node_scroll_state(&mut self, node_id: NodeId) {
+        self.forget_stretch(ScrollTarget::Node(node_id));
         if let Some(layout) = self.nodes[node_id].try_layout_data_mut()
             && layout.scroll_offset != Point::ZERO
         {
@@ -204,6 +210,7 @@ impl BaseDocument {
 
     pub(crate) fn clamp_viewport_scroll(&mut self) {
         let (current, min, max) = self.scroll_state(ScrollTarget::Viewport, false);
+        let (min, max) = self.widen_by_stretch(ScrollTarget::Viewport, min, max);
         let clamped = Point {
             x: current.x.clamp(min.x, max.x),
             y: current.y.clamp(min.y, max.y),
@@ -252,13 +259,29 @@ impl BaseDocument {
 
         let target = self.canonical_scroll_target(request.target);
 
+        // What is stretched already takes a user's scroll first; anything else puts the
+        // scroller it moves back within its range.
+        let mut request = request;
+        let mut moved_stretch = false;
+        match (request.source, request.amount) {
+            (ScrollSource::User, ScrollAmount::By(delta)) => {
+                let (left, moved) = self.scroll_stretch(delta, request.overscroll);
+                request.amount = ScrollAmount::By(left);
+                moved_stretch = moved;
+                if left == Point::ZERO {
+                    return moved;
+                }
+            }
+            _ => self.forget_stretch(target),
+        }
+
         // Text inputs and sub-documents scroll their own content rather than an overflow
         // scrollport, so they only take part in the chained (user-initiated) path.
         if let (ScrollTarget::Node(node_id), ScrollAmount::By(delta), ScrollOverflow::Chain) =
             (target, request.amount, request.overflow)
         {
             if let Some(has_changed) = self.scroll_inner_content_by(node_id, delta, request) {
-                return has_changed;
+                return has_changed | moved_stretch;
             }
         }
 
@@ -271,9 +294,11 @@ impl BaseDocument {
                 y: current.y + by.y,
             },
         };
+        // An axis that is stretched has taken all it was given, and stays where it is drawn.
+        let (low, high) = self.widen_by_stretch(target, min, max);
         let end = Point {
-            x: unclamped.x.clamp(min.x, max.x),
-            y: unclamped.y.clamp(min.y, max.y),
+            x: unclamped.x.clamp(low.x, high.x),
+            y: unclamped.y.clamp(low.y, high.y),
         };
 
         if self.should_scroll_smoothly(target, request.behavior) {
@@ -281,7 +306,7 @@ impl BaseDocument {
             return end != current;
         }
 
-        let has_changed = self.write_scroll_offset(target, end);
+        let has_changed = self.write_scroll_offset(target, end) | moved_stretch;
 
         // Transfer the delta the target could not consume to the next scroller in the chain.
         if request.overflow == ScrollOverflow::Chain {
@@ -290,16 +315,17 @@ impl BaseDocument {
                 x: if contains.x { 0.0 } else { unclamped.x - end.x },
                 y: if contains.y { 0.0 } else { unclamped.y - end.y },
             };
-            if remainder != Point::ZERO {
-                if let Some(next) = self.next_scroller_in_chain(target) {
-                    let request = ScrollRequest {
-                        target: next,
-                        amount: ScrollAmount::By(remainder),
-                        ..request
-                    };
-                    return has_changed | self.scroll(request);
-                }
-            }
+            let scrolls = Point {
+                x: max.x > min.x,
+                y: max.y > min.y,
+            };
+            let next = self.next_scroller_in_chain(target);
+            let left = Point {
+                x: unclamped.x - end.x,
+                y: unclamped.y - end.y,
+            };
+            return has_changed
+                | self.pass_scroll_on(target, next, scrolls, left, remainder, request);
         }
 
         has_changed
@@ -337,6 +363,14 @@ impl BaseDocument {
             .and_then(|el| el.text_input_data_mut())
             .unwrap();
 
+        let target = ScrollTarget::Node(node_id);
+        // A single-line input's text is too short a way to go to be stretched.
+        let scrolls = Point {
+            x: false,
+            y: input.is_multiline
+                && input.max_scroll_offset(content_box_width, content_box_height) > 0.0,
+        };
+
         // `TextInputData::scroll_by` takes (and returns the unconsumed part of) a delta in
         // the opposite direction to a scroll offset.
         let mut remainder = delta;
@@ -349,6 +383,7 @@ impl BaseDocument {
         }
 
         let has_changed = remainder != delta;
+        let left = remainder;
 
         // Text inputs scroll their own content, so they need no scroll container check.
         let contains = self.nodes[node_id].contains_overscroll();
@@ -359,18 +394,56 @@ impl BaseDocument {
             remainder.y = 0.0;
         }
 
-        if remainder != Point::ZERO {
-            if let Some(next) = self.next_scroller_in_chain(ScrollTarget::Node(node_id)) {
-                let request = ScrollRequest {
-                    target: next,
-                    amount: ScrollAmount::By(remainder),
-                    ..request
-                };
-                return Some(has_changed | self.scroll(request));
+        let next = self.next_scroller_in_chain(target);
+        Some(has_changed | self.pass_scroll_on(target, next, scrolls, left, remainder, request))
+    }
+
+    /// Pass the scroll `target` could not take to the next scroller in the chain, or, where the
+    /// chain ends, to a stretch: `left` is all it could not take, `remainder` that without what
+    /// `overscroll-behavior` keeps from the chain. `scrolls` is whether `target` has anything
+    /// to scroll, on each axis.
+    fn pass_scroll_on(
+        &mut self,
+        target: ScrollTarget,
+        next: Option<ScrollTarget>,
+        scrolls: Point<bool>,
+        left: Point<f64>,
+        remainder: Point<f64>,
+        mut request: ScrollRequest,
+    ) -> bool {
+        if let Some(overscroll) = &mut request.overscroll {
+            if scrolls.x {
+                overscroll.scroller.x = Some(target);
+            }
+            if scrolls.y {
+                overscroll.scroller.y = Some(target);
             }
         }
 
-        Some(has_changed)
+        let remainder = match next {
+            Some(_) => remainder,
+            None => Point::ZERO,
+        };
+        let kept = Point {
+            x: left.x - remainder.x,
+            y: left.y - remainder.y,
+        };
+        let mut has_changed = false;
+        if let Some(overscroll) = request.overscroll
+            && kept != Point::ZERO
+        {
+            has_changed |= self.begin_stretch(kept, overscroll);
+        }
+        if let Some(next) = next
+            && remainder != Point::ZERO
+        {
+            has_changed |= self.scroll(ScrollRequest {
+                target: next,
+                amount: ScrollAmount::By(remainder),
+                ..request
+            });
+        }
+        has_changed
     }
 
     /// Whether `overscroll-behavior` stops scroll chaining out of `target` on the x and y axes.
@@ -490,6 +563,7 @@ impl BaseDocument {
             source: ScrollSource::User,
             behavior: ScrollBehavior::Instant,
             interrupt_animation: false,
+            overscroll: None,
         })
     }
 
@@ -506,6 +580,7 @@ impl BaseDocument {
             source: ScrollSource::User,
             behavior: ScrollBehavior::Instant,
             interrupt_animation: false,
+            overscroll: None,
         })
     }
 
@@ -514,6 +589,18 @@ impl BaseDocument {
         anchor_node_id: Option<NodeId>,
         scroll_x: f64,
         scroll_y: f64,
+    ) -> bool {
+        self.scroll_chain_with(anchor_node_id, scroll_x, scroll_y, None)
+    }
+
+    /// [`BaseDocument::scroll_chain_by`] for a scroll that stretches what it comes to the end
+    /// of, as `overscroll` says.
+    pub(crate) fn scroll_chain_with(
+        &mut self,
+        anchor_node_id: Option<NodeId>,
+        scroll_x: f64,
+        scroll_y: f64,
+        overscroll: Option<Overscroll>,
     ) -> bool {
         self.scroll(ScrollRequest {
             target: anchor_node_id.map_or(ScrollTarget::Viewport, ScrollTarget::Node),
@@ -527,6 +614,7 @@ impl BaseDocument {
             // A user-initiated scroll aborts any smooth scroll in progress, so that the
             // two do not fight over the scroll offset for the rest of the animation.
             interrupt_animation: true,
+            overscroll,
         })
     }
 
@@ -649,6 +737,7 @@ impl BaseDocument {
             source: ScrollSource::Programmatic,
             behavior,
             interrupt_animation: true,
+            overscroll: None,
         });
     }
 
@@ -787,6 +876,7 @@ impl BaseDocument {
     }
 
     pub fn resolve_scroll_animation(&mut self) {
+        self.resolve_stretch();
         match &mut self.scroll_animation {
             ScrollAnimationState::Fling(fling_state) => {
                 let time_ms = SystemTime::now()
@@ -814,7 +904,14 @@ impl BaseDocument {
                 fling_state.last_seen_time = time_ms;
                 let fling_state = fling_state.clone();
 
-                let moved = self.scroll_chain_by(Some(fling_state.target), dx, dy);
+                // Thrown at an end, it carries on past it at the speed it has.
+                let velocity = Point {
+                    x: -fling_state.x_velocity,
+                    y: -fling_state.y_velocity,
+                };
+                let overscroll = Overscroll::new(Pull::Thrown(velocity), velocity.x, velocity.y);
+                let moved =
+                    self.scroll_chain_with(Some(fling_state.target), dx, dy, Some(overscroll));
                 // Stopped by its speed, or by an end: nothing left to scroll.
                 if (fling_state.x_velocity.abs() < 0.01 && fling_state.y_velocity.abs() < 0.01)
                     || (!moved && time_diff_ms > 0.0)

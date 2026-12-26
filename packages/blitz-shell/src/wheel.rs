@@ -21,6 +21,10 @@
 //!   slows as blitz-dom's touch fling does: UIKit's deceleration, 0.998 of the
 //!   speed kept a millisecond. Two fingers set down again, a press, the
 //!   pointer moving, or any new scrolling stops it.
+//!   The document is told which it is, the fingers' movement or the glide
+//!   after it, and when they lifted: what they pulled past its end is held
+//!   there until then, and what the glide throws past it comes back
+//!   (blitz-dom's `overscroll.rs`).
 //! - A mouse wheel's notch is eased out over about 75 ms, as a browser does.
 //!
 //! Everything given in is given out: the smoother changes when a page
@@ -28,7 +32,7 @@
 
 use std::collections::VecDeque;
 
-use blitz_traits::events::BlitzWheelDelta;
+use blitz_traits::events::{BlitzWheelDelta, BlitzWheelPhase, BlitzWheelSource};
 use winit::event::TouchPhase;
 
 /// Whether wheel input goes through a [`WheelSmoother`] on this platform.
@@ -76,13 +80,44 @@ const MAX_FRAME_MS: f64 = 50.0;
 pub(crate) struct WheelFrame {
     pub lines: Option<(f64, f64)>,
     pub pixels: Option<(f64, f64)>,
+    /// Whether `pixels` is of fingers on a trackpad, which say when they lift.
+    pub fingers: bool,
+    /// Whether `pixels` is a glide's, and none of it the fingers' own.
+    pub gliding: bool,
+    /// Whether the fingers' movement ends with this frame: they have lifted.
+    pub lifted: bool,
 }
 
 impl WheelFrame {
-    pub fn deltas(self) -> impl Iterator<Item = BlitzWheelDelta> {
-        let lines = self.lines.map(|(x, y)| BlitzWheelDelta::Lines(x, y));
-        let pixels = self.pixels.map(|(x, y)| BlitzWheelDelta::Pixels(x, y));
-        lines.into_iter().chain(pixels)
+    /// The wheel events it goes out as. None is `Started`: what the smoother
+    /// gives out is its own movement, a frame's worth, and blitz-dom's axis
+    /// lock passes a gesture it never saw start through on both axes, as this
+    /// path scrolled before the lock existed.
+    pub fn events(
+        self,
+    ) -> impl Iterator<Item = (BlitzWheelDelta, BlitzWheelPhase, BlitzWheelSource)> {
+        let lines = self.lines.map(|(x, y)| {
+            let delta = BlitzWheelDelta::Lines(x, y);
+            (delta, BlitzWheelPhase::Moved, BlitzWheelSource::Wheel)
+        });
+        let pixels = self.pixels.map(|(x, y)| {
+            let source = match (self.fingers, self.gliding) {
+                (false, _) => BlitzWheelSource::Unknown,
+                (true, true) => BlitzWheelSource::Momentum,
+                (true, false) => BlitzWheelSource::Finger,
+            };
+            (
+                BlitzWheelDelta::Pixels(x, y),
+                BlitzWheelPhase::Moved,
+                source,
+            )
+        });
+        let lifted = self.lifted.then_some((
+            BlitzWheelDelta::Pixels(0.0, 0.0),
+            BlitzWheelPhase::Ended,
+            BlitzWheelSource::Finger,
+        ));
+        lines.into_iter().chain(pixels).chain(lifted)
     }
 }
 
@@ -109,6 +144,11 @@ struct Gesture {
     lifted: Option<(f64, (f64, f64))>,
     /// How much of the glide has been given out.
     glided: (f64, f64),
+    /// Whether it is of fingers on a trackpad, and not of a mouse with a
+    /// smooth wheel, or a device that does not say what it is.
+    fingers: bool,
+    /// Whether the document has been told that the fingers lifted.
+    told: bool,
 }
 
 impl Gesture {
@@ -207,15 +247,15 @@ impl WheelSmoother {
         moving || self.notches.is_some() || self.flush != WheelFrame::default()
     }
 
-    /// One wheel event, at `now`.
-    pub fn push(&mut self, now: f64, delta: BlitzWheelDelta, phase: TouchPhase) {
+    /// One wheel event, at `now`, from `fingers` on a trackpad or not.
+    pub fn push(&mut self, now: f64, delta: BlitzWheelDelta, phase: TouchPhase, fingers: bool) {
         match delta {
-            BlitzWheelDelta::Pixels(x, y) => self.push_pixels(now, x, y, phase),
+            BlitzWheelDelta::Pixels(x, y) => self.push_pixels(now, x, y, phase, fingers),
             BlitzWheelDelta::Lines(x, y) => self.push_lines(now, x, y),
         }
     }
 
-    fn push_pixels(&mut self, now: f64, x: f64, y: f64, phase: TouchPhase) {
+    fn push_pixels(&mut self, now: f64, x: f64, y: f64, phase: TouchPhase, fingers: bool) {
         self.finish_notches();
         // A glide is cut short by new movement, and a new gesture starts
         // where it was.
@@ -240,6 +280,8 @@ impl WheelSmoother {
                 replayed: now - lag,
                 lifted: None,
                 glided: (0.0, 0.0),
+                fingers,
+                told: false,
             });
         }
         let g = self.gesture.as_mut().expect("a gesture was just made");
@@ -314,6 +356,8 @@ impl WheelSmoother {
                 &mut self.flush.pixels,
                 (end.x - g.given.0, end.y - g.given.1),
             );
+            self.flush.fingers = g.fingers;
+            self.flush.lifted |= g.fingers && g.lifted.is_some() && !g.told;
         }
     }
 
@@ -331,7 +375,10 @@ impl WheelSmoother {
             let lag = self.lag.unwrap_or(DEFAULT_LAG_MS);
             let replay = now - lag;
             let (x, y) = g.at(replay);
-            add(&mut frame.pixels, (x - g.given.0, y - g.given.1));
+            let moved = (x - g.given.0, y - g.given.1);
+            frame.fingers = g.fingers;
+            frame.gliding = frame.pixels.is_none() && moved == (0.0, 0.0);
+            add(&mut frame.pixels, moved);
             g.given = (x, y);
             g.replayed = g.replayed.max(replay);
             // Keep the one report at or before the replay and those after,
@@ -357,6 +404,10 @@ impl WheelSmoother {
                 // Ended without saying so.
                 None => replay >= end.t && now - end.t >= GESTURE_TIMEOUT_MS,
             };
+            if g.fingers && !g.told && g.lifted.is_some() && replay >= end.t {
+                g.told = true;
+                frame.lifted = true;
+            }
             if done {
                 self.gesture = None;
             }
@@ -383,6 +434,8 @@ impl WheelSmoother {
                 *delta = None;
             }
         }
+        frame.fingers &= frame.pixels.is_some();
+        frame.gliding &= frame.pixels.is_some();
         frame
     }
 }
@@ -431,7 +484,7 @@ mod tests {
                 } else {
                     TouchPhase::Moved
                 };
-                s.push(next_report, px(step), phase);
+                s.push(next_report, px(step), phase, true);
                 first = false;
                 next_report += every;
             } else {
@@ -494,6 +547,62 @@ mod tests {
     }
 
     #[test]
+    fn the_document_hears_once_that_the_fingers_lifted_and_what_glides() {
+        let mut s = WheelSmoother::default();
+        let mut out = Vec::new();
+        for (t, phase) in [
+            (0.0, TouchPhase::Started),
+            (10.0, TouchPhase::Moved),
+            (20.0, TouchPhase::Ended),
+        ] {
+            s.push(t, px(15.0), phase, true);
+            out.push(s.tick(t + 1.0));
+        }
+        let mut t = 21.0;
+        while s.is_active(t) && t < 6000.0 {
+            t += FRAME;
+            out.push(s.tick(t));
+        }
+        let lift = out.iter().position(|f| f.lifted).expect("a lift");
+        assert_eq!(out.iter().filter(|f| f.lifted).count(), 1);
+        assert!(out[..lift].iter().all(|f| !f.gliding));
+        assert!(
+            out[lift + 1..]
+                .iter()
+                .all(|f| f.gliding || f.pixels.is_none())
+        );
+    }
+
+    #[test]
+    fn resting_fingers_have_not_lifted_and_a_mouse_has_none_to_lift() {
+        let sources = |fingers: bool, end: TouchPhase| {
+            let mut s = WheelSmoother::default();
+            s.push(0.0, px(5.0), TouchPhase::Started, fingers);
+            s.push(10.0, px(5.0), TouchPhase::Moved, fingers);
+            let rest = (0..60).map(|i| s.tick(10.5 + i as f64 * FRAME));
+            let mut events: Vec<_> = rest.flat_map(WheelFrame::events).collect();
+            s.push(1000.0, px(0.0), end, fingers);
+            let end = (0..60).map(|i| s.tick(1000.5 + i as f64 * FRAME));
+            let rested = events.len();
+            events.extend(end.flat_map(WheelFrame::events));
+            let phases = events.into_iter().map(|(_, phase, source)| (phase, source));
+            (rested, phases.collect::<Vec<_>>())
+        };
+        let (rested, fingers) = sources(true, TouchPhase::Ended);
+        let held = (BlitzWheelPhase::Moved, BlitzWheelSource::Finger);
+        assert!(rested > 0 && fingers[..rested].iter().all(|e| *e == held));
+        let lift = (BlitzWheelPhase::Ended, BlitzWheelSource::Finger);
+        assert_eq!(&fingers[rested..], &[lift]);
+        let unsaid = (BlitzWheelPhase::Moved, BlitzWheelSource::Unknown);
+        assert!(
+            sources(false, TouchPhase::Moved)
+                .1
+                .iter()
+                .all(|e| *e == unsaid)
+        );
+    }
+
+    #[test]
     fn a_slow_lift_does_not_glide() {
         let mut s = WheelSmoother::default();
         // 0.02 px/ms: a careful drag to place a line.
@@ -511,7 +620,7 @@ mod tests {
         frames(&mut s, 200.5, 400.0);
         assert!(s.is_active(400.0));
         // The fingers come back, the other way.
-        s.push(400.0, px(-5.0), TouchPhase::Started);
+        s.push(400.0, px(-5.0), TouchPhase::Started, true);
         let out = frames(&mut s, 400.5, 600.0);
         assert!(out.iter().all(|d| *d <= 0.0), "the glide went on: {out:?}");
         assert!((out.iter().sum::<f64>() + 5.0).abs() < 1e-6);
@@ -531,8 +640,8 @@ mod tests {
     #[test]
     fn resting_fingers_keep_frames_coming_only_for_a_while() {
         let mut s = WheelSmoother::default();
-        s.push(0.0, px(10.0), TouchPhase::Started);
-        s.push(16.0, px(10.0), TouchPhase::Moved);
+        s.push(0.0, px(10.0), TouchPhase::Started, true);
+        s.push(16.0, px(10.0), TouchPhase::Moved, true);
         frames(&mut s, 0.5, 60.0);
         // Caught up with the reports, but the next may come at any frame.
         assert!(s.is_active(60.0));
@@ -558,7 +667,12 @@ mod tests {
     #[test]
     fn a_notch_eases_out_to_exactly_its_lines() {
         let mut s = WheelSmoother::default();
-        s.push(0.0, BlitzWheelDelta::Lines(0.0, -3.0), TouchPhase::Moved);
+        s.push(
+            0.0,
+            BlitzWheelDelta::Lines(0.0, -3.0),
+            TouchPhase::Moved,
+            true,
+        );
         let mut moved = Vec::new();
         let mut t = 0.0;
         while s.is_active(t) && t < 1000.0 {
@@ -577,9 +691,14 @@ mod tests {
     #[test]
     fn a_wheel_notch_finishes_a_trackpad_gesture_first() {
         let mut s = WheelSmoother::default();
-        s.push(0.0, px(10.0), TouchPhase::Started);
-        s.push(10.0, px(10.0), TouchPhase::Moved);
-        s.push(12.0, BlitzWheelDelta::Lines(0.0, 1.0), TouchPhase::Moved);
+        s.push(0.0, px(10.0), TouchPhase::Started, true);
+        s.push(10.0, px(10.0), TouchPhase::Moved, true);
+        s.push(
+            12.0,
+            BlitzWheelDelta::Lines(0.0, 1.0),
+            TouchPhase::Moved,
+            true,
+        );
         let f = s.tick(13.0);
         assert_eq!(f.pixels, Some((0.0, 20.0)));
         assert!(f.lines.is_some_and(|l| l.1 > 0.0));

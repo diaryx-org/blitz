@@ -248,6 +248,11 @@ published crates (`apps/diaryx/patches` there):
   id, which a reused slot made arbitrary.
 - A touch fling slows as UIKit's scroll view does: the finger's own speed,
   0.998 of it kept a millisecond.
+- A scroller pulled past an end by a finger or a trackpad stretches as UIKit's
+  does and springs back, and a throw carries past the end and comes back
+  (`blitz-dom/src/overscroll.rs`): the outermost scroller the scroll reached,
+  unless its `overscroll-behavior` is `none`. A mouse wheel, a scrollbar's
+  thumb and a script stop at the end.
 - The viewport is the whole window on every platform: the shell no longer
   subtracts the safe area or paints its margins white, and a page keeps
   clear of the notch itself (`Window::safe_area`).

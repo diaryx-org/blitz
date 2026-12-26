@@ -20,7 +20,9 @@ use taffy::AbsoluteAxis;
 use crate::{
     BaseDocument,
     node::{ScrollbarRef, SpecialElementData},
+    overscroll::{Overscroll, Pull},
     scrolling::{FlingState, ScrollAnimationState},
+    util::Point,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -110,6 +112,13 @@ impl PanState {
         (dx, dy)
     }
 
+    /// How far the finger has gone over the samples kept.
+    fn recent(&self) -> (f64, f64) {
+        self.samples.iter().fold((0.0, 0.0), |(x, y), sample| {
+            (x + sample.dx as f64, y + sample.dy as f64)
+        })
+    }
+
     fn generate_fling(&self, time_ms: u64) -> Option<FlingState> {
         // Generate "fling"
         if let Some(last_sample) = self.samples.back()
@@ -173,6 +182,10 @@ impl PanState {
 /// How far a finger goes, in CSS pixels, before the way it set off is read, where `touch-action`
 /// lets only one axis pan.
 const TOUCH_DIRECTION_SLOP: f32 = 6.0;
+
+/// How far a finger goes, in CSS pixels, before it stretches a scroller that is at its end:
+/// UIKit's distance for a drag.
+const STRETCH_SLOP: f32 = 10.0;
 
 fn touch_action_pan_axes(doc: &BaseDocument, node_id: NodeId) -> (bool, bool) {
     let pan_x_flags = TouchAction::AUTO | TouchAction::MANIPULATION | TouchAction::PAN_X;
@@ -298,7 +311,14 @@ pub(crate) fn handle_pointermove(
         let target = state.target;
         let (dx, dy) = state.update(time_ms, event.screen_x(), event.screen_y());
 
-        let has_changed = doc.scroll_chain_by(Some(target), dx, dy);
+        // A stretch begins on the axis the finger mostly moves along, and only once it has gone
+        // too far to be a tap: at the end of a list, a tap's wobble is no scroll.
+        let (recent_x, recent_y) = state.recent();
+        let far_enough = doc.cancelled_press.is_some()
+            || (x - doc.mousedown_position.x).hypot(y - doc.mousedown_position.y) > STRETCH_SLOP;
+        let overscroll = far_enough.then(|| Overscroll::new(Pull::Held, recent_x, recent_y));
+
+        let has_changed = doc.scroll_chain_with(Some(target), dx, dy, overscroll);
         // The page moved under the finger: the press is a scroll now, not a
         // press the page should act on (a long press, say).
         if has_changed {
@@ -647,13 +667,19 @@ pub(crate) fn handle_pointerup(
         .unwrap()
         .as_millis() as u64;
 
-    if let DragMode::Panning(state) = &drag_mode
-        && !default_prevented
-    {
-        if let Some(fling) = state.generate_fling(time_ms) {
-            doc.scroll_animation = ScrollAnimationState::Fling(fling);
-            doc.shell_provider.request_redraw();
-        }
+    let fling = match &drag_mode {
+        DragMode::Panning(state) if !default_prevented => state.generate_fling(time_ms),
+        _ => None,
+    };
+    if event.is_finger() {
+        doc.release_stretch(fling.as_ref().map_or(Point::ZERO, |fling| Point {
+            x: -fling.x_velocity,
+            y: -fling.y_velocity,
+        }));
+    }
+    if let Some(fling) = fling {
+        doc.scroll_animation = ScrollAnimationState::Fling(fling);
+        doc.shell_provider.request_redraw();
     }
 
     // A click goes to the nearest element the press and the release were both

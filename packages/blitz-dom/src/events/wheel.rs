@@ -4,6 +4,8 @@ use blitz_traits::{
 };
 
 use crate::BaseDocument;
+use crate::overscroll::{Overscroll, Pull, now_ms};
+use crate::util::Point;
 
 /// The axes a wheel event's default scroll moves.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -97,8 +99,65 @@ pub(crate) fn handle_wheel(doc: &mut BaseDocument, _: NodeId, event: BlitzWheelE
         WheelAxes::Vertical => (0.0, scroll_y),
     };
 
-    let has_changed = doc.scroll_chain_by(doc.get_hover_node_id(), scroll_x, scroll_y);
+    let overscroll = overscroll(doc, &event, scroll_x, scroll_y);
+    let hovered = doc.get_hover_node_id();
+    let has_changed = doc.scroll_chain_with(hovered, scroll_x, scroll_y, overscroll);
     if has_changed {
         doc.shell_provider.request_redraw();
+    }
+    // One throw bounces once: what is left of its momentum stops at the end.
+    if event.source == BlitzWheelSource::Momentum && doc.is_springing() {
+        doc.wheel_momentum.spent = true;
+    }
+    release_wheel(doc, &event);
+}
+
+/// When the last wheel event came, and whether the momentum under way has bounced off an end.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WheelMomentum {
+    last_seen_time: f64,
+    spent: bool,
+}
+
+/// How a wheel event stretches what it scrolls to the end of. Fingers on a trackpad hold it, and
+/// their momentum throws it. A mouse wheel, and a device that says nothing of when the fingers
+/// lift, stop there: nothing would let the scroller go.
+fn overscroll(
+    doc: &mut BaseDocument,
+    event: &BlitzWheelEvent,
+    scroll_x: f64,
+    scroll_y: f64,
+) -> Option<Overscroll> {
+    let now = now_ms();
+    let since = (now - doc.wheel_momentum.last_seen_time).clamp(4.0, 50.0);
+    doc.wheel_momentum.last_seen_time = now;
+    let pull = match event.source {
+        BlitzWheelSource::Momentum if doc.wheel_momentum.spent => return None,
+        BlitzWheelSource::Momentum => Pull::Thrown(Point {
+            x: -scroll_x / since,
+            y: -scroll_y / since,
+        }),
+        source => {
+            doc.wheel_momentum.spent = false;
+            if source != BlitzWheelSource::Finger {
+                return None;
+            }
+            Pull::Held
+        }
+    };
+    Some(Overscroll::new(pull, scroll_x, scroll_y))
+}
+
+/// Let go of what a trackpad scroll stretched, as the fingers lift. The spring takes it back,
+/// and the momentum that follows does not stretch it again.
+pub(crate) fn release_wheel(doc: &mut BaseDocument, event: &BlitzWheelEvent) {
+    if event.source == BlitzWheelSource::Finger
+        && matches!(
+            event.phase,
+            BlitzWheelPhase::Ended | BlitzWheelPhase::Cancelled
+        )
+        && doc.release_stretch(Point::ZERO)
+    {
+        doc.wheel_momentum.spent = true;
     }
 }

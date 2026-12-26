@@ -1,5 +1,5 @@
 use crate::NodeTree;
-use crate::events::{DragMode, EventQueue, WheelGesture, handle_dom_event};
+use crate::events::{DragMode, EventQueue, WheelGesture, WheelMomentum, handle_dom_event};
 use crate::layout::construct::ConstructionTask;
 use crate::layout::damage::ALL_DAMAGE;
 use crate::mutator::ViewportMut;
@@ -9,7 +9,8 @@ use crate::net::{
     StylesheetLoader,
 };
 use crate::node::{ImageData, NodeFlags, RasterImageData, SpecialElementData, Status, TextBrush};
-use crate::scrolling::ScrollAnimationState;
+use crate::overscroll::Stretch;
+use crate::scrolling::{ScrollAnimationState, ScrollTarget};
 use crate::selection::TextSelection;
 use crate::stylo::{BlitzNode, UserAgentStylesheet, init_stylo_prefs};
 use crate::stylo::{DeviceChanges, make_device, make_media_data};
@@ -361,6 +362,8 @@ pub struct BaseDocument {
     pub(crate) scrollbar_activity: HashMap<NodeId, Instant>,
     /// Whether and what kind of scroll animation is currently in progress
     pub(crate) scroll_animation: ScrollAnimationState,
+    /// The scroller that is past an end, held there or springing back
+    pub(crate) stretch: Option<Stretch>,
     /// Events which have been generated but not yet dispatched. Drained by the
     /// [`EventDriver`](crate::EventDriver).
     pub(crate) pending_events: EventQueue,
@@ -368,6 +371,8 @@ pub struct BaseDocument {
     pub(crate) resize_observers: HashMap<NodeId, ResizeObserverEntry>,
     /// The trackpad scroll gesture under way, locked to its main axis
     pub(crate) wheel_gesture: WheelGesture,
+    /// The momentum that follows it
+    pub(crate) wheel_momentum: WheelMomentum,
 
     /// Text selection state (for non-input text)
     pub(crate) text_selection: TextSelection,
@@ -617,9 +622,11 @@ impl BaseDocument {
             hovered_scrollbar: None,
             scrollbar_activity: HashMap::new(),
             scroll_animation: ScrollAnimationState::None,
+            stretch: None,
             pending_events: EventQueue::default(),
             resize_observers: HashMap::new(),
             wheel_gesture: WheelGesture::default(),
+            wheel_momentum: WheelMomentum::default(),
             text_selection: TextSelection::default(),
             scratch: DocumentScratch::default(),
         };
@@ -1337,8 +1344,10 @@ impl BaseDocument {
             DragMode::ScrollbarDrag(state) => state.scrollbar.node_id == node_id,
             DragMode::Selecting | DragMode::Held | DragMode::None => false,
         };
+        self.forget_stretch(ScrollTarget::Node(node_id));
         if drag_references_node {
             self.drag_mode = DragMode::None;
+            self.release_stretch(crate::Point::ZERO);
         }
         self.scrollbar_activity.remove(&node_id);
     }
@@ -2198,6 +2207,7 @@ impl BaseDocument {
     /// says so (`handle_pointerdown`).
     pub(crate) fn begin_press(&mut self) {
         self.drag_mode = DragMode::None;
+        self.release_stretch(crate::Point::ZERO);
         self.press_selects = false;
         self.cancelled_press = None;
     }
@@ -2762,6 +2772,7 @@ impl BaseDocument {
             | self.subdoc_is_animating
             | custom_widget_is_animating
             | (self.scroll_animation != ScrollAnimationState::None)
+            | self.is_springing()
             | self.scrollbars_animating()
     }
 

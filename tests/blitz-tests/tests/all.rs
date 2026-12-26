@@ -69,6 +69,7 @@ mod next_frame;
 mod oof_dynamic_cb;
 mod outset_box_shadow_shape;
 mod overflow_after_container_relayout;
+mod overscroll;
 mod overscroll_behavior;
 mod paint_order;
 mod paint_tree_bench;

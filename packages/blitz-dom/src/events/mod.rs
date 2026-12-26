@@ -18,9 +18,9 @@ use pointer::{
     record_pointerdown,
 };
 pub(crate) use queue::EventQueue;
-pub(crate) use wheel::WheelGesture;
+pub(crate) use wheel::{WheelGesture, WheelMomentum};
 
-use wheel::handle_wheel;
+use wheel::{handle_wheel, release_wheel};
 
 use crate::BaseDocument;
 
@@ -145,6 +145,7 @@ pub(crate) fn handle_dom_event(
             // A scroll gesture has to see each of its events to know where it starts and ends.
             DomEventData::Wheel(data) => {
                 doc.wheel_gesture.track(data);
+                release_wheel(doc, data);
             }
             // The pointer has pressed or lifted whether or not the page wanted the default
             // action.
@@ -254,11 +255,17 @@ pub(crate) fn handle_dom_event(
         DomEventData::PointerDown(event) => {
             // A finger that lands on a fling stops it, and that is all it does: it
             // focuses nothing and is no press for the page, as on a phone.
+            // So does one that lands on a scroller springing back from past its end.
+            let caught_spring = event.is_finger() && doc.is_springing_under(target_node_id);
+            if caught_spring {
+                doc.hold_stretch();
+            }
             let caught_fling = event.is_finger()
-                && matches!(
-                    doc.scroll_animation,
-                    crate::scrolling::ScrollAnimationState::Fling(_)
-                );
+                && (caught_spring
+                    || matches!(
+                        doc.scroll_animation,
+                        crate::scrolling::ScrollAnimationState::Fling(_)
+                    ));
             record_pointerdown(doc, event.page_x(), event.page_y());
             if caught_fling {
                 cancel_press(doc, target_node_id, event);
@@ -401,7 +408,8 @@ pub(crate) fn handle_dom_event(
     // Keep the focused text input scrolled so that its caret stays visible. Keyboard/IME events
     // target the focused input, and pointer events that hit a text input focus it, so the
     // focused node is the input whose caret may have moved.
-    if may_move_text_input_caret {
+    // A finger that pans the input leaves the caret where it is, in view or not.
+    if may_move_text_input_caret && !matches!(doc.drag_mode, DragMode::Panning(_)) {
         if let Some(focus_id) = doc.focus_node_id {
             doc.clamp_text_input_scroll(focus_id);
         }

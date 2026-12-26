@@ -2201,7 +2201,7 @@ impl Node {
     }
 
     /// Whether the node's `overscroll-behavior` stops scroll chaining on each axis.
-    /// `contain` and `none` both do, as Blitz draws no overscroll effect.
+    /// `contain` and `none` both do; `none` also keeps the node from stretching (`overscroll.rs`).
     pub(crate) fn contains_overscroll(&self) -> crate::Point<bool> {
         use style::values::computed::OverscrollBehavior;
         let contains = |behavior| {
