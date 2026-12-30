@@ -95,6 +95,7 @@ pub(crate) fn encode_copy_pass(
     instances: &[GpuCopyInstance],
     source_bind_group: &BindGroup,
     output_view: &TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
     label: &'static str,
 ) {
     let instance_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -109,7 +110,7 @@ pub(crate) fn encode_copy_pass(
             depth_slice: None,
             resolve_target: None,
             ops: wgpu::Operations {
-                load: wgpu::LoadOp::Load,
+                load,
                 store: wgpu::StoreOp::Store,
             },
         })],

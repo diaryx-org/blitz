@@ -9,6 +9,7 @@ pub(crate) mod copy;
 pub(crate) mod filter;
 pub(crate) mod strip;
 
+use alloc::vec::Vec;
 use crate::draw::{ExternalTextureBindings, ExternalTextureRun};
 use crate::render::wgpu::RenderTargetConfig;
 use crate::render::wgpu::bindings::TextureBindings;
@@ -171,6 +172,8 @@ pub(crate) struct RendererContext<'a> {
     pub(crate) external_texture_bind_groups: HashMap<ExternalTextureBindings, BindGroup>,
     pub(crate) scratch_buffers: &'a mut ScratchBuffers,
     pub(crate) root_load_op: wgpu::LoadOp<wgpu::Color>,
+    /// PATCH(diaryx): the layer pages drawn into so far this frame.
+    pub(crate) begun_pages: Vec<LayerTextureId>,
 }
 
 impl RendererContext<'_> {
@@ -200,6 +203,16 @@ impl RendererContext<'_> {
         core::mem::replace(&mut self.root_load_op, wgpu::LoadOp::Load)
     }
 
+    /// PATCH(diaryx): how a pass into `page` begins: from a clear page if it is the frame's first.
+    /// A tiled GPU then need not read what was there, which clearing it after each frame had it do.
+    fn take_layer_load_op(&mut self, page: LayerTextureId) -> wgpu::LoadOp<wgpu::Color> {
+        if self.begun_pages.contains(&page) {
+            return wgpu::LoadOp::Load;
+        }
+        self.begun_pages.push(page);
+        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+    }
+
     fn texture_size(&self) -> SizeU16 {
         self.resources.texture_size
     }
@@ -207,6 +220,8 @@ impl RendererContext<'_> {
 
 impl Backend for RendererContext<'_> {
     type Error = core::convert::Infallible;
+
+    const STARTS_CLEAR: bool = true;
 
     fn opaque_draw_pass(
         &mut self,

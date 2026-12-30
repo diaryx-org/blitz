@@ -131,7 +131,7 @@ use self::allocate::{Atlases, LayerAllocationRequest};
 use self::cursor::Cursor;
 pub(crate) use self::execute::{Backend, execute};
 use self::round::{
-    BlendOp, FilterOp, FilterTextureRegions, Round, RoundStage, Rounds, SchedulePoint,
+    BlendOp, FilterOp, FilterTextureRegions, Round, RoundStage, Rounds, SchedulePoint, Seen,
 };
 use crate::draw::{Draw, DrawBuffers, DrawBuilder, DrawState, RectU16Ext};
 use crate::filter::{FilterContext, FilterPassPlan, GpuLens, Lens, PreparedGpuFilter};
@@ -149,7 +149,9 @@ use vello_common::filter_effects::{Filter, FilterPrimitive};
 use vello_common::kurbo::Affine;
 use vello_common::geometry::{PaddingU16, RectU16, SizeU16};
 use vello_common::peniko::BlendMode;
-use vello_common::record::{CommandRecorder, LayerProps, Node, RecordedLayer, RecordedLayerKind};
+use vello_common::record::{
+    CommandRecorder, Drawable, LayerProps, Node, RecordedLayer, RecordedLayerKind,
+};
 use vello_common::strip::visit_strip_fill_segments;
 use vello_common::strip_generator::StripStorage;
 use vello_common::tile::Tile;
@@ -324,6 +326,7 @@ impl<'a, 'p> Scheduler<'a, 'p> {
     fn build(mut self) -> Result<Schedule, RenderError> {
         let mut rounds = Rounds::default();
         self.schedule_root(&mut rounds)?;
+        rounds.gather_clears(self.cursor.taken());
 
         // Since the strips should be rendered front-to-back.
         self.storage.buffers.draw_buffers.opaque.reverse();
@@ -371,6 +374,7 @@ impl<'a, 'p> Scheduler<'a, 'p> {
             // Schedule the blit back into the main framebuffer.
             let draw_point = rounds.build_draw(
                 &mut state,
+                SchedulePoint::start(0),
                 &mut self.storage.buffers.draw_buffers,
                 Some(layer.sampled()),
                 |builder| {
@@ -450,6 +454,7 @@ impl<'a, 'p> Scheduler<'a, 'p> {
                 region,
                 layer.kind,
                 filter,
+                None,
                 target.schedule_state.ready,
                 rounds,
             )?;
@@ -565,17 +570,39 @@ impl<'a, 'p> Scheduler<'a, 'p> {
             return;
         }
 
-        rounds.build_draw(
-            state,
-            &mut self.storage.buffers.draw_buffers,
-            // Normal draws don't depend on any child layer.
-            None,
-            |builder| {
-                for draw in &self.recorder.draws[draws.start as usize..draws.end as usize] {
-                    builder.push_draw(draw, self.strip_storage, self.paint_resolver);
-                }
-            },
-        );
+        // PATCH(diaryx): until something had to be drawn in a later pass, they all go in one. After
+        // that each goes in the earliest that what is beneath it allows.
+        let step = if state.is_in_one_pass() {
+            draws.len()
+        } else {
+            1
+        };
+        for draws in draws
+            .clone()
+            .step_by(step)
+            .map(|start| start..draws.end.min(start + u32::try_from(step).unwrap()))
+        {
+            let after = match &self.recorder.draws[draws.start as usize] {
+                draw if step == 1 => match self.draw_bbox(draw) {
+                    Some(bbox) => self.ready_in(state, bbox),
+                    None => continue,
+                },
+                _ => state.ready,
+            };
+            let point = rounds.build_draw(
+                state,
+                after,
+                &mut self.storage.buffers.draw_buffers,
+                // Normal draws don't depend on any child layer.
+                None,
+                |builder| {
+                    for draw in &self.recorder.draws[draws.start as usize..draws.end as usize] {
+                        builder.push_draw(draw, self.strip_storage, self.paint_resolver);
+                    }
+                },
+            );
+            state.landed.push((Landed::Draws(draws), point));
+        }
     }
 
     /// Compose a rendered child into a parent layer.
@@ -712,6 +739,9 @@ impl<'a, 'p> Scheduler<'a, 'p> {
 
         // Make sure the layer's ready state accounts for the blend operation.
         parent_state.ready = blend_point;
+        parent_state
+            .landed
+            .push((Landed::Area(blend_bbox), blend_point));
 
         Ok(())
     }
@@ -725,8 +755,11 @@ impl<'a, 'p> Scheduler<'a, 'p> {
         rounds: &mut Rounds,
     ) {
         // Schedule the actual layer fill command.
+        let area = child_layer.sample_region.layer_bbox;
+        let after = self.ready_in(parent_state, area);
         let draw_point = rounds.build_draw(
             parent_state,
+            after,
             &mut self.storage.buffers.draw_buffers,
             Some(child_layer.sampled()),
             |builder| {
@@ -738,6 +771,8 @@ impl<'a, 'p> Scheduler<'a, 'p> {
                 );
             },
         );
+
+        parent_state.landed.push((Landed::Area(area), draw_point));
 
         // Now that the child layer has been composited into the parent, don't forget to release
         // the child layer at the end of this round, since its rendered representation does not
@@ -791,6 +826,7 @@ impl<'a, 'p> Scheduler<'a, 'p> {
         region: LayerTextureRegion,
         kind: &RecordedLayerKind,
         filter: PreparedGpuFilter,
+        seen: Option<Seen>,
         ready: SchedulePoint,
         rounds: &mut Rounds,
     ) -> Result<SchedulePoint, RenderError> {
@@ -826,6 +862,7 @@ impl<'a, 'p> Scheduler<'a, 'p> {
                 textures,
                 filter_data_offset: filter.data_offset,
                 gpu_filter: filter.data,
+                seen,
             },
         );
 
@@ -883,6 +920,17 @@ impl<'a, 'p> Scheduler<'a, 'p> {
             }),
             placement: FilterLayerPlacement::default(),
         };
+        let frosted = lens.as_ref().is_some_and(|lens| lens.material.is_some());
+        let shown = clip_path.bbox.intersect(read_bbox);
+        let seen = lens.as_ref().filter(|_| frosted).map(|lens| Seen {
+            rect: RectU16::new(
+                shown.x0 - read_bbox.x0,
+                shown.y0 - read_bbox.y0,
+                shown.x1 - read_bbox.x0,
+                shown.y1 - read_bbox.y0,
+            ),
+            reach: lens.sharp_reach(),
+        });
         let lens = lens
             .as_ref()
             .map(|lens| GpuLens::new(lens, (read_bbox.x0, read_bbox.y0)));
@@ -903,10 +951,39 @@ impl<'a, 'p> Scheduler<'a, 'p> {
         let mut backdrop_state =
             TargetScheduleState::new_layer(backdrop_region, allocation.round_idx);
 
-        // Copy what the parent holds there now.
-        let parent_ready = parent_state.ready;
-        rounds.build_draw(
+        // Copy what the parent holds there now. Only what was drawn there has to be waited for:
+        // panes apart from one another are then copied, filtered and drawn back in the same
+        // passes, however many there are.
+        //
+        // Where glass is frosted, what is more than two of the blur's deviations off is not waited
+        // for: it is a fiftieth of what the glass shows, and most often another pane.
+        let near = match (filter_data, frosted) {
+            (
+                Some(FilterData {
+                    filter,
+                    filter_padding: far,
+                    ..
+                }),
+                true,
+            ) if matches!(
+                filter.graph.primitives.as_slice(),
+                [FilterPrimitive::GaussianBlur { .. }]
+            ) =>
+            {
+                let near = |padding: u16| (padding / 3 * 2).max(reach);
+                clip_path.bbox.expand(PaddingU16::new(
+                    near(far.left),
+                    near(far.top),
+                    near(far.right),
+                    near(far.bottom),
+                ))
+            }
+            _ => read_bbox,
+        };
+        let parent_ready = self.ready_in(parent_state, near.intersect(read_bbox));
+        let copied = rounds.build_draw(
             &mut backdrop_state,
+            SchedulePoint::start(0),
             &mut self.storage.buffers.draw_buffers,
             Some(SampledRegion {
                 target: parent_region.texture.target,
@@ -922,12 +999,23 @@ impl<'a, 'p> Scheduler<'a, 'p> {
             },
         );
 
-        let filtered =
-            self.schedule_filter(backdrop_region, &kind, filter, backdrop_state.ready, rounds)?;
+        // What is drawn there later must not be in the copy.
+        parent_state.landed.push((Landed::Area(read_bbox), copied));
+
+        let filtered = self.schedule_filter(
+            backdrop_region,
+            &kind,
+            filter,
+            seen,
+            backdrop_state.ready,
+            rounds,
+        )?;
 
         // And draw it back through the clip.
+        let after = self.ready_in(parent_state, clip_path.bbox);
         let draw_point = rounds.build_draw(
             parent_state,
+            after,
             &mut self.storage.buffers.draw_buffers,
             Some(SampledRegion {
                 target: backdrop_region.texture.target,
@@ -942,9 +1030,46 @@ impl<'a, 'p> Scheduler<'a, 'p> {
                 );
             },
         );
+        parent_state
+            .landed
+            .push((Landed::Area(clip_path.bbox), draw_point));
         self.clear_and_release_allocation(allocation.allocation, draw_point.round, rounds);
 
         Ok(())
+    }
+
+    /// PATCH(diaryx): the point after which everything drawn so far within `area` of the target is
+    /// there, and everything that read it has read it. What is drawn there next is drawn then.
+    fn ready_in<T: ScheduleTarget>(
+        &self,
+        state: &TargetScheduleState<T>,
+        area: RectU16,
+    ) -> SchedulePoint {
+        let touches = |bbox: RectU16| !bbox.intersect(area).is_empty();
+        // A round the cursor has passed may be neither drawn in nor cleared after.
+        let start = state
+            .began
+            .max(SchedulePoint::start(self.cursor.current_round()));
+        state.landed.iter().fold(start, |ready, (landed, point)| {
+            let waits = *point > ready
+                && match landed {
+                    Landed::Area(bbox) => touches(*bbox),
+                    Landed::Draws(draws) => self.recorder.draws
+                        [draws.start as usize..draws.end as usize]
+                        .iter()
+                        .any(|draw| self.draw_bbox(draw).is_some_and(touches)),
+                };
+            if waits { *point } else { ready }
+        })
+    }
+
+    /// The bounds of a recorded draw, if it draws anything.
+    fn draw_bbox(&self, draw: &RecordedDraw) -> Option<RectU16> {
+        let strips = match draw {
+            RecordedDraw::Path(path) => &self.strip_storage.strips[path.strips.clone()],
+            RecordedDraw::Rect(_) => &[],
+        };
+        draw.bbox(strips)
     }
 
     /// Lazily allocate a target for an open layer and return its scheduling state.
@@ -1099,6 +1224,8 @@ impl Rounds {
     fn build_draw<T: ScheduleTarget>(
         &mut self,
         state: &mut TargetScheduleState<T>,
+        // PATCH(diaryx): what the draw waits for in its own target, where it was all of it.
+        after: SchedulePoint,
         draw_buffers: &mut DrawBuffers,
         sampled_layer: Option<SampledRegion>,
         f: impl FnOnce(&mut DrawBuilder<'_, T>),
@@ -1116,13 +1243,11 @@ impl Rounds {
             .expect("draw target and sampled layer must have compatible texture parities");
 
         // Determine when the draw is safe to execute.
-        let mut draw_point = sampled_layer.map_or_else(
-            || state.next_draw(),
-            |layer| state.next_draw_after(layer.ready),
-        );
+        let after = sampled_layer.map_or(after, |layer| after.max(layer.ready));
+        let mut draw_point = state.next_draw_after(after);
         // While also ensuring the chosen round has a compatible texture binding.
         draw_point = self.bind_at_or_after(draw_point, round_bindings);
-        state.ready = draw_point;
+        state.ready = state.ready.max(draw_point);
         self.ensure_exists(draw_point.round);
         let target_round = self.round_mut(draw_point.round);
         let target_draw = state.draw_state.target.draw_mut(target_round);
@@ -1181,6 +1306,19 @@ struct TargetScheduleState<T: ScheduleTarget> {
     draw_state: DrawState<T>,
     /// Point after which all currently scheduled contents of this target are available.
     ready: SchedulePoint,
+    /// PATCH(diaryx): the point from which the target may be drawn into.
+    began: SchedulePoint,
+    /// PATCH(diaryx): what was drawn into the target, or read from it, and when.
+    landed: Vec<(Landed, SchedulePoint)>,
+}
+
+/// PATCH(diaryx): something drawn into a target or read from it, for where that was.
+#[derive(Debug)]
+enum Landed {
+    /// Recorded draws, by index.
+    Draws(core::ops::Range<u32>),
+    /// Something within these bounds of the scene.
+    Area(RectU16),
 }
 
 impl<T: ScheduleTarget> TargetScheduleState<T> {
@@ -1188,15 +1326,16 @@ impl<T: ScheduleTarget> TargetScheduleState<T> {
         Self {
             draw_state: DrawState::new(target, target_bbox, use_depth_buffer),
             ready: SchedulePoint::start(start_round),
+            began: SchedulePoint::start(start_round),
+            landed: Vec::new(),
         }
     }
 
-    /// Return the earliest point at which another draw can be appended to this target.
+    /// Return the earliest point at or after `after` at which this target is drawn into.
     ///
-    /// If [`Self::ready`] is already at this target's draw stage, the new draw can be batched into
-    /// the same pass. Otherwise, it must use the next occurrence of the target's draw stage. The
-    /// resulting point can therefore be later than [`Self::ready`]. For example, assume we have a
-    /// sequence of three nested layers allocated as follows:
+    /// If `after` is already at this target's draw stage, the new draw can be batched into the same
+    /// pass. Otherwise, it must use the next occurrence of the target's draw stage. For example,
+    /// assume we have a sequence of three nested layers allocated as follows:
     ///
     /// - L0 in odd texture
     /// - L1 in even texture
@@ -1204,18 +1343,15 @@ impl<T: ScheduleTarget> TargetScheduleState<T> {
     ///
     /// In a round, we first execute even blends, so we do `Blend(L1, L2)`. L1 is now ready for L0
     /// to sample _in that same round_, so [`Self::ready`] of L1 will still have the same round
-    /// index. However, if we want to append more draws to L1, we need to wait until the next round,
-    /// since all draws in a round happen before blend ops. Since the next draw depends on the
-    /// previous blend to have finished, it cannot happen in the same round anymore.
-    fn next_draw(&self) -> SchedulePoint {
-        self.ready.after_or_at(self.draw_state.target.draw_stage())
+    /// index. However, if we want to append more draws to L1 there, we need to wait until the next
+    /// round, since all draws in a round happen before blend ops.
+    fn next_draw_after(&self, after: SchedulePoint) -> SchedulePoint {
+        after.after_or_at(self.draw_state.target.draw_stage())
     }
 
-    /// Return the earliest draw point that executes after an external dependency.
-    fn next_draw_after(&self, dependency: SchedulePoint) -> SchedulePoint {
-        dependency
-            .after_or_at(self.draw_state.target.draw_stage())
-            .max(self.next_draw())
+    /// Whether all that was drawn so far was drawn in one pass, and nothing was read since.
+    fn is_in_one_pass(&self) -> bool {
+        self.landed.iter().all(|(_, point)| *point == self.ready)
     }
 }
 

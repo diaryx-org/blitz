@@ -38,7 +38,9 @@ pass's own bilinear sampler, clamped to the source. The 15 tests pass with
 And `PASS_GLASS` (15): a material (`apply_glass`), after IPR's `Glass.wgsl`,
 `SDFElement.wgsl` and `SDFEffect.wgsl` (MIT, `LICENSE-IPR`). Its panes have
 continuous corners and meld as a lens's do. What IPR blurs to several strengths
-is here one blur mixed with the sharp backdrop and eight taps of it.
+is here one blur mixed with the sharp backdrop and eight taps of it. The blur
+is read at the size it was made at, a fraction of the glass's by the
+header's decimation counts. `PASS_QUARTER` (16) downscales by 4x for it.
 
 ## When it goes
 

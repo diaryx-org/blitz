@@ -4,7 +4,7 @@
 //! GPU filter encoding and executable pass planning.
 
 use crate::copy::GpuCopyInstance;
-use crate::schedule::round::FilterOp;
+use crate::schedule::round::{FilterOp, Seen};
 use crate::util::pack_u16_pair;
 use alloc::vec::Vec;
 use bytemuck::{Pod, Zeroable};
@@ -124,6 +124,8 @@ pub(crate) mod pass_kind {
     pub(crate) const LENS: u32 = 14;
     /// PATCH(diaryx): draw the filter's lens as a material of glass over the source.
     pub(crate) const GLASS: u32 = 15;
+    /// PATCH(diaryx): downscale both axes twice, for the frost of glass.
+    pub(crate) const QUARTER: u32 = 16;
 }
 
 pub(crate) fn edge_mode_to_gpu(mode: EdgeMode) -> u32 {
@@ -530,6 +532,20 @@ impl Lens {
         self.rim.max(self.bleed).max(0.0).ceil() as u16
     }
 
+    /// How far outside its panes a material reads the backdrop as it was before it was blurred, in
+    /// whole pixels: as far as its edge bends outward and parts colors, and the taps there spread
+    /// (`glass_blurred` in filter.wesl takes them up to 1.8 times a blur of 6 CSS pixels away).
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a reach in pixels, saturated"
+    )]
+    pub(crate) fn sharp_reach(&self) -> u16 {
+        self.material.as_ref().map_or(0, |Material(m)| {
+            (m[2].abs() + m[56].abs() + 11.0 * m[25]).ceil() as u16 + 1
+        })
+    }
+
     /// The lens as it lies in the scene, under `transform`.
     pub(crate) fn transformed(&self, transform: &vello_common::kurbo::Affine) -> Self {
         #[expect(clippy::cast_possible_truncation, reason = "a scale factor")]
@@ -852,6 +868,10 @@ impl FilterPassPlan {
                 filter_type::FLOOD => {
                     builder.emit(pass_kind::FLOOD);
                 }
+                // PATCH(diaryx): the glass, next, reads the frost as small as it is blurred.
+                filter_type::GAUSSIAN_BLUR if filter.gpu_filter.has_glass() => {
+                    builder.emit_frost_sequence(&filter.gpu_filter);
+                }
                 filter_type::GAUSSIAN_BLUR => {
                     builder.emit_blur_sequence(&filter.gpu_filter);
                 }
@@ -947,6 +967,10 @@ impl<'a> FilterPassBuilder<'a> {
         let (sw, sh) = self.sizer.current();
         let (dw, dh) = match kind {
             pass_kind::DOWNSCALE => self.sizer.downscale_axes(DecimationAxes::Both),
+            pass_kind::QUARTER => {
+                self.sizer.downscale_axes(DecimationAxes::Both);
+                self.sizer.downscale_axes(DecimationAxes::Both)
+            }
             pass_kind::DOWNSCALE_X => self.sizer.downscale_axes(DecimationAxes::X),
             pass_kind::DOWNSCALE_Y => self.sizer.downscale_axes(DecimationAxes::Y),
             pass_kind::UPSCALE => self.sizer.upscale_axes(DecimationAxes::Both),
@@ -971,6 +995,20 @@ impl<'a> FilterPassBuilder<'a> {
         let rect_origin = |rect: RectU16| pack_u16_pair(rect.x0, rect.y0);
         let size = |size: SizeU16| pack_u16_pair(size.width(), size.height());
 
+        // PATCH(diaryx): glass is drawn where it is seen, from its near corner to its far one: these
+        // two in place of the sizes, which are the source's (`vs_main` in filter.wesl).
+        let (dest_size, near) = match self.op.seen {
+            Some(seen) if kind == pass_kind::GLASS => (
+                SizeU16::from_wh(seen.rect.x1, seen.rect.y1),
+                pack_u16_pair(seen.rect.x0, seen.rect.y0),
+            ),
+            _ if kind == pass_kind::GLASS => (dest_size, 0),
+            _ => (
+                dest_size,
+                pack_u16_pair(original.rect.width(), original.rect.height()),
+            ),
+        };
+
         self.passes.step_mut(self.step).push(FilterInstanceData {
             source_origin: rect_origin(source_rect),
             source_size: size(source_size),
@@ -979,7 +1017,7 @@ impl<'a> FilterPassBuilder<'a> {
             dest_texture_size: size(dest_texture_size),
             filter_data_offset: self.op.filter_data_offset,
             original_origin: rect_origin(original.rect),
-            original_size: pack_u16_pair(original.rect.width(), original.rect.height()),
+            original_size: near,
             filter_pass_kind: kind,
         });
 
@@ -1028,6 +1066,50 @@ impl<'a> FilterPassBuilder<'a> {
         }
     }
 
+    /// PATCH(diaryx): the passes of a blur that glass is then seen through: no upscales, as the
+    /// glass's pass samples the coarsest level itself (`glass_frost` in filter.wesl), and two
+    /// levels of the decimation in a pass where it can.
+    fn emit_frost_sequence(&mut self, filter: &GpuFilterData) {
+        let (n_x, n_y) = (filter.n_decimations_x(), filter.n_decimations_y());
+        let levels = decimation_levels(n_x, n_y);
+        let both = n_x.min(n_y);
+        let blurs = usize::from(filter.blurs_x()) + usize::from(filter.blurs_y());
+        let after = 1 + usize::from(filter.has_color_matrix());
+
+        let mut quarters = both / 2;
+        let passes = |quarters: usize| levels.len() - quarters + blurs + after;
+        // An odd number would end in the temporary region, and a full-size copy back.
+        if quarters > 0 && !passes(quarters).is_multiple_of(2) {
+            quarters -= 1;
+        }
+
+        // The quarterings first: what comes after them is a sixteenth as much.
+        for _ in 0..quarters {
+            self.emit(pass_kind::QUARTER);
+        }
+        for _ in 0..both - 2 * quarters {
+            self.emit(pass_kind::DOWNSCALE);
+        }
+        for axes in levels.clone().skip(both) {
+            self.emit(match axes {
+                DecimationAxes::Both => pass_kind::DOWNSCALE,
+                DecimationAxes::X => pass_kind::DOWNSCALE_X,
+                DecimationAxes::Y => pass_kind::DOWNSCALE_Y,
+            });
+        }
+        if filter.blurs_x() {
+            self.emit(pass_kind::BLUR_H);
+        }
+        if filter.blurs_y() {
+            self.emit(pass_kind::BLUR_V);
+        }
+
+        // The glass is as large as the region again.
+        for axes in levels.rev() {
+            self.sizer.upscale_axes(axes);
+        }
+    }
+
     fn ensure_result_in_original(&mut self) {
         if !self.current_is_original {
             self.emit(pass_kind::COPY);
@@ -1035,12 +1117,21 @@ impl<'a> FilterPassBuilder<'a> {
     }
 
     fn push_copy_to_scratch_pass(&mut self) {
-        let original = self.op.textures.original;
+        let region = self.op.textures.original.rect;
+        // PATCH(diaryx): of glass, no more than it reads.
+        let rect = self.op.seen.map_or(region, |Seen { rect, reach }| {
+            RectU16::new(
+                region.x0 + rect.x0.saturating_sub(reach),
+                region.y0 + rect.y0.saturating_sub(reach),
+                (region.x0 + rect.x1).saturating_add(reach).min(region.x1),
+                (region.y0 + rect.y1).saturating_add(reach).min(region.y1),
+            )
+        });
         let dest_texture_size = self.texture_size;
         let copy_instance = GpuCopyInstance {
-            dest_texture_origin: pack_u16_pair(original.rect.x0, original.rect.y0),
-            source_texture_origin: pack_u16_pair(original.rect.x0, original.rect.y0),
-            copy_rect_size: pack_u16_pair(original.rect.width(), original.rect.height()),
+            dest_texture_origin: pack_u16_pair(rect.x0, rect.y0),
+            source_texture_origin: pack_u16_pair(rect.x0, rect.y0),
+            copy_rect_size: pack_u16_pair(rect.width(), rect.height()),
             dest_texture_size: pack_u16_pair(dest_texture_size.width(), dest_texture_size.height()),
         };
 
@@ -1166,6 +1257,7 @@ mod tests {
             ),
             filter_data_offset,
             gpu_filter,
+            seen: None,
         }
     }
 
@@ -1699,6 +1791,54 @@ mod tests {
         assert!(at(pass_kind::BLUR_V).is_some(), "{kinds:?}");
         assert!(at(pass_kind::BLUR_V) < at(pass_kind::GLASS), "{kinds:?}");
         assert_eq!(at(pass_kind::LENS), None, "{kinds:?}");
+    }
+
+    /// The glass samples the frost at the size it was blurred at: nothing is scaled back up, and
+    /// nothing copied back at the end.
+    #[test]
+    fn frost_is_not_scaled_back_up_for_glass() {
+        let mut lens = lens();
+        lens.material = Some(Material([0.0; 72]));
+        for std_deviation in [1.0, 3.0, 6.0, 12.0, 25.0, 50.0, 79.0, 150.0] {
+            let blur = FilterPrimitive::GaussianBlur {
+                std_deviation_x: std_deviation,
+                std_deviation_y: std_deviation,
+                edge_mode: EdgeMode::None,
+            };
+            let mut context = FilterContext::default();
+            let prepared = context.push_with_lens(
+                Some(&filter_data([blur])),
+                Some(GpuLens::new(&lens, (0, 0))),
+            );
+            let mut plan = FilterPassPlan::default();
+            plan.init([filter_op(prepared.data, 0)], SizeU16::new(64));
+            let steps: Vec<FilterInstanceData> = plan.steps().map(|step| step[0]).collect();
+            let kinds: Vec<u32> = steps.iter().map(|step| step.filter_pass_kind).collect();
+
+            assert!(!kinds.contains(&pass_kind::UPSCALE), "{kinds:?}");
+            let levels: usize = kinds
+                .iter()
+                .map(|&kind| match kind {
+                    pass_kind::DOWNSCALE => 1,
+                    pass_kind::QUARTER => 2,
+                    _ => 0,
+                })
+                .sum();
+            assert_eq!(levels, prepared.data.n_decimations_x(), "{kinds:?}");
+            // It ends where it began, by a copy only where there is no quartering to split.
+            assert!(kinds.len().is_multiple_of(2), "{kinds:?}");
+            assert!(
+                kinds.last() == Some(&pass_kind::GLASS) || levels < 2,
+                "{kinds:?}"
+            );
+            let glass = steps
+                .iter()
+                .find(|step| step.filter_pass_kind == pass_kind::GLASS)
+                .unwrap();
+            // Without a part that is seen, all of it, from its near corner.
+            assert_eq!(glass.dest_size, glass.source_size);
+            assert_eq!(glass.original_size, 0);
+        }
     }
 
     #[test]

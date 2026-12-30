@@ -11,6 +11,7 @@
 use crate::schedule::allocate::{
     AllocatedTextureRegion, Allocation, Atlases, LayerAllocationRequest,
 };
+use crate::target::TextureRegion;
 use crate::{IntermediateTextureError, RenderError};
 use alloc::vec::Vec;
 
@@ -23,6 +24,8 @@ pub(super) struct Cursor {
     atlases: Atlases,
     /// Allocations to deallocate after each indexed round completes.
     pending_releases: Vec<Vec<AllocatedTextureRegion>>,
+    /// PATCH(diaryx): every region handed out, and the round it may first be drawn in.
+    taken: Vec<(TextureRegion, usize)>,
 }
 
 impl Cursor {
@@ -31,6 +34,7 @@ impl Cursor {
             current_round: 0,
             atlases,
             pending_releases: Vec::new(),
+            taken: Vec::new(),
         }
     }
 
@@ -48,10 +52,22 @@ impl Cursor {
         self.atlases.require_scratch_texture();
     }
 
+    /// PATCH(diaryx): every region handed out, and the round it may first be drawn in.
+    pub(super) fn taken(&self) -> &[(TextureRegion, usize)] {
+        &self.taken
+    }
+
     pub(super) fn allocate_layer(
         &mut self,
         request: LayerAllocationRequest,
     ) -> Result<Allocation, RenderError> {
+        let allocation = self.find_layer(request)?;
+        self.taken
+            .push((allocation.allocation.clear_region(), allocation.round_idx));
+        Ok(allocation)
+    }
+
+    fn find_layer(&mut self, request: LayerAllocationRequest) -> Result<Allocation, RenderError> {
         // TODO: This can be optimized further. Currently, we try go through all pending releases
         // until we have enough space or are forced to create a new texture. However, we don't
         // consider the parity of the texture request. In case we are requesting an even

@@ -457,6 +457,7 @@ impl Renderer {
             external_texture_bind_groups: HashMap::new(),
             scratch_buffers: &mut self.scene_preparer.scratch_buffers,
             root_load_op: wgpu::LoadOp::Load,
+            begun_pages: Vec::new(),
         };
 
         ctx.init_root_clear(target_init, root_output_target);

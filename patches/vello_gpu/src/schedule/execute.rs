@@ -20,6 +20,10 @@ pub(crate) trait Backend {
     /// The error returned while executing a render pass.
     type Error;
 
+    /// PATCH(diaryx): whether the first pass of a frame into a layer page starts from a cleared
+    /// one, whatever was left on it. What a frame leaves there is then not cleared after.
+    const STARTS_CLEAR: bool = false;
+
     /// Execute the opaque pass against the root target with the given strips. If this method is
     /// ever called, it's called before any of the other ones and only once.
     ///
@@ -123,7 +127,7 @@ impl Rounds {
         // reference it via slices.
 
         // We iterate over each round separately.
-        for round in self.iter() {
+        for (index, round) in self.iter().enumerate() {
             // Draw the even layer texture before the odd one. A child layer always lives in the opposite
             // group from its parent, and only odd-texture draws sample the even texture (never the reverse
             // within a round), so this order guarantees those pixels are ready when we read them.
@@ -156,6 +160,15 @@ impl Rounds {
 
             // And in the end, clear all layer regions that are deallocated in this round.
             for props in round.clear_passes() {
+                // PATCH(diaryx): unless nothing is drawn there any more.
+                let parity = props.target.texture_parity;
+                if R::STARTS_CLEAR
+                    && !self.rounds[index + 1..]
+                        .iter()
+                        .any(|later| later.texture_binding.layer_id(parity) == Some(props.target))
+                {
+                    continue;
+                }
                 backend.clear_pass(props.target, props.rects)?;
             }
         }
@@ -359,9 +372,7 @@ mod tests {
                 Stage::OddFilter,
                 Stage::OddBlend,
                 Stage::RootDraw,
-                Stage::EvenClear,
-                Stage::OddClear,
-                // Second round.
+                // Second round, and the clears of both.
                 Stage::EvenBlend,
                 Stage::OddDraw,
                 Stage::RootDraw,

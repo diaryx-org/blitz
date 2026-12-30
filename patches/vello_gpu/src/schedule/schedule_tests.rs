@@ -469,8 +469,8 @@ fn odd_child() {
     assert!(rounds_view[1].even.has_child_layer);
 }
 
-#[test]
-fn draw_after_blend() {
+/// A draw, a blended layer at 8, and a draw at `x` after it.
+fn draw_after_blend_case(x: f64) -> ScheduledCase {
     let mut case = SceneCase::new(32, 8);
     case.layer(|case| {
         case.draw_at(0.0, 0.5);
@@ -480,10 +480,14 @@ fn draw_after_blend() {
             None,
             |case| case.draw_at(8.0, 0.5),
         );
-        case.draw_at(24.0, 0.5);
+        case.draw_at(x, 0.5);
     });
+    case.schedule_root(true)
+}
 
-    let scheduled = case.schedule_root(true);
+#[test]
+fn draw_after_blend() {
+    let scheduled = draw_after_blend_case(8.0);
     let rounds_view = scheduled.views();
 
     assert_eq!(rounds_view[0].odd.x.len(), 1);
@@ -492,6 +496,15 @@ fn draw_after_blend() {
         1
     );
     assert_eq!(rounds_view[1].odd.x.len(), 1);
+}
+
+// PATCH(diaryx): only what is beneath a draw has to be there before it.
+#[test]
+fn draw_apart_from_a_blend_before_it() {
+    let scheduled = draw_after_blend_case(24.0);
+    let rounds_view = scheduled.views();
+
+    assert_eq!(rounds_view[0].odd.x.len(), 2);
 }
 
 #[test]
@@ -1082,4 +1095,46 @@ fn backdrop_without_a_clip_draws_none() {
         .unwrap();
 
     assert_eq!(filter_passes(&scheduled), 0);
+}
+
+/// Two panes, the second's left edge at `x`, and the rounds in which something is filtered.
+fn rounds_that_filter_two_panes(x: f64) -> usize {
+    let mut case = SceneCase::new(64, 32);
+    case.draw(Rect::new(0.0, 0.0, 64.0, 32.0), 1.0);
+    for x in [4.0, x] {
+        let clip = Rect::new(x, 4.0, x + 12.0, 20.0);
+        let clip = vello_common::kurbo::Shape::to_path(&clip, 0.1);
+        case.scene.push_layer_with_backdrop(
+            Some(&clip),
+            None,
+            None,
+            None,
+            None,
+            Some(offset_filter()),
+            None,
+        );
+        case.draw(Rect::new(x, 8.0, x + 8.0, 16.0), 0.5);
+        case.scene.pop_layer();
+    }
+
+    let scheduled = case
+        .schedule(RootTarget::UserSurface, SizeU16::new(128), 8, true)
+        .unwrap();
+
+    assert_eq!(filter_passes(&scheduled), 2);
+    scheduled
+        .views()
+        .iter()
+        .filter(|round| round.filter_passes.iter().sum::<usize>() > 0)
+        .count()
+}
+
+#[test]
+fn backdrops_apart_are_filtered_together() {
+    assert_eq!(rounds_that_filter_two_panes(40.0), 1);
+}
+
+#[test]
+fn a_backdrop_over_another_waits_for_it() {
+    assert_eq!(rounds_that_filter_two_panes(12.0), 2);
 }

@@ -148,6 +148,38 @@ header's bit 22. The pass reads two pictures, the blurred backdrop the filter
 before it made and the sharp one it was made from, so `needs_copy_pass` keeps
 the latter in the scratch texture. Two tests.
 
+## Fewer passes
+
+A phone's screen of Diaryx, a page under three panes of glass, took about
+seventy render passes a frame, and an iPhone 15 Pro 17 ms of its GPU. What
+follows cuts that by more than half. On an M3 Pro the same frame went from 7.4 ms to
+4.4, and no pixel by more than 2 in 255.
+
+- The frost of a material is left at the size it is blurred at, and its
+  pass samples it there (`emit_frost_sequence`; `glass_frost` in the
+  shader). A `QUARTER` pass (16) halves twice at once. A wide frost was
+  fourteen passes and is six.
+- A draw into a target waited for all that was drawn there before it. It
+  waits now for what overlaps it (`Scheduler::ready_in`, from
+  `TargetScheduleState::landed`), and a backdrop likewise for what overlaps
+  the area it reads, so panes apart from one another are copied, filtered
+  and drawn back in the same passes. What a backdrop read is not drawn over
+  before it has read it. A frosted material's backdrop does not wait for
+  what is more than two of its blur's deviations off.
+- A region was cleared at the end of the round it was let go in. Clears wait
+  for the last round they can (`Rounds::gather_clears`), and most are then
+  one pass for each page.
+
+- The `GLASS` pass draws, and the copy of the sharp backdrop holds, only what
+  is seen and what that reads (`Seen`), not all that is read for the blur.
+- The wgpu backend begins each layer page of a frame cleared
+  (`Backend::STARTS_CLEAR`), so what a frame leaves is not cleared after it.
+
+The last two took the M3 Pro from 4.4 ms to 4.1.
+
+Working a filter in textures of its own size, not on the layer pages, was
+tried too and made no difference on the M3 Pro.
+
 Checked on 0.4 on Linux (Asahi), drawn into an image by
 `anyrender_vello_gpu`'s `VelloGpuImageRenderer`: pills and panels over
 text, stripes and gradients bend them at the rim, with and without a blur,

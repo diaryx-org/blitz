@@ -458,11 +458,9 @@ impl RendererContext<'_> {
         let opaque_count = opaque_count as u32;
         let alpha_count = alpha_count as u32;
 
-        let color_load_op = if matches!(target, DrawPassTarget::Root(_)) {
-            self.take_root_load_op()
-        } else {
-            // For layer targets we always want to load.
-            wgpu::LoadOp::Load
+        let color_load_op = match target {
+            DrawPassTarget::Root(_) => self.take_root_load_op(),
+            DrawPassTarget::Layer(page) => self.take_layer_load_op(page),
         };
         let enable_opaque = self.depth_view.is_some() && target.enable_opaque();
 

@@ -223,6 +223,7 @@ impl RendererContext<'_> {
                 .copied()
                 .map(GpuBlendInstance::copy_from_scratch),
         );
+        let load = self.take_layer_load_op(bindings.target());
         encode_copy_pass(
             self.device,
             self.encoder,
@@ -230,6 +231,7 @@ impl RendererContext<'_> {
             &self.scratch_buffers.copy_instances,
             &self.resources.scratch_copy_bind_group,
             self.resources.layer_view(bindings.target()),
+            load,
             "Copy Blend Scratch To Layer",
         );
     }

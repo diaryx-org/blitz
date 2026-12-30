@@ -3,6 +3,7 @@
 
 //! The filter pass.
 
+use alloc::vec::Vec;
 use crate::RenderError;
 use crate::render::wgpu::passes::copy::encode_copy_pass;
 use crate::render::wgpu::passes::{Programs, RendererContext};
@@ -233,6 +234,9 @@ impl RendererContext<'_> {
                 },
             );
         }
+        let loads: Vec<_> = (0..plan.steps().count())
+            .map(|step| self.take_layer_load_op(bindings.output(step)))
+            .collect();
         let resources = &*self.resources;
         let filter_pair_bind_groups = &resources.filter_pair_bind_groups[&bindings];
 
@@ -244,11 +248,12 @@ impl RendererContext<'_> {
                 copy_pass,
                 &filter_pair_bind_groups.copy_source,
                 resources.scratch_view(),
+                wgpu::LoadOp::Load,
                 "Filter Copy Pass",
             );
         }
 
-        for (step_index, instances) in plan.steps().enumerate() {
+        for ((step_index, instances), load) in plan.steps().enumerate().zip(loads) {
             let input = bindings.input(step_index);
             let output = bindings.output(step_index);
             encode_filter_pass(
@@ -260,6 +265,7 @@ impl RendererContext<'_> {
                 &filter_pair_bind_groups.inputs[input.texture_parity.get_parity()],
                 &resources.filter_original_bind_group,
                 output,
+                load,
             );
         }
     }
@@ -274,6 +280,7 @@ pub(crate) fn encode_filter_pass(
     input_bind_group: &BindGroup,
     original_texture_bind_group: &BindGroup,
     output: LayerTextureId,
+    load: wgpu::LoadOp<wgpu::Color>,
 ) {
     let output_view = resources.layer_view(output);
     let instance_count = u32::try_from(instances.len()).unwrap();
@@ -290,7 +297,7 @@ pub(crate) fn encode_filter_pass(
             depth_slice: None,
             resolve_target: None,
             ops: wgpu::Operations {
-                load: wgpu::LoadOp::Load,
+                load,
                 store: wgpu::StoreOp::Store,
             },
         })],

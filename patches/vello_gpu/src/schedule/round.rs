@@ -81,6 +81,42 @@ impl Rounds {
         self.rounds[round_idx].layer_texture_clears[parity].push(rect);
     }
 
+    /// PATCH(diaryx): put each clear off to the last round it can wait for, so that a page is
+    /// cleared in few passes, most often one, and not in one after each round. It can wait until
+    /// the region, or a part of it, is `taken` again; no round between has it bound otherwise.
+    pub(super) fn gather_clears(&mut self, taken: &[(TextureRegion, usize)]) {
+        for round_idx in 0..self.rounds.len() {
+            for parity in 0..2 {
+                let round = &mut self.rounds[round_idx];
+                let rects = core::mem::take(&mut round.layer_texture_clears[parity]);
+                let page = round
+                    .texture_binding
+                    .layer_id(TextureParity::from_parity(parity));
+                for rect in rects {
+                    let end = taken
+                        .iter()
+                        .filter(|(region, first)| {
+                            *first > round_idx
+                                && Some(region.target) == page
+                                && !region.rect.intersect(rect).is_empty()
+                        })
+                        .map(|(_, first)| *first)
+                        .min()
+                        .unwrap_or(self.rounds.len())
+                        .min(self.rounds.len());
+                    let last = (round_idx..end)
+                        .rev()
+                        .find(|&later| {
+                            let binding = &self.rounds[later].texture_binding;
+                            binding.layer_id(TextureParity::from_parity(parity)) == page
+                        })
+                        .unwrap_or(round_idx);
+                    self.rounds[last].layer_texture_clears[parity].push(rect);
+                }
+            }
+        }
+    }
+
     pub(super) fn ensure_exists(&mut self, round_idx: usize) {
         while self.rounds.len() <= round_idx {
             self.rounds.push(Round::default());
@@ -513,6 +549,17 @@ pub(crate) struct FilterOp {
     pub(crate) filter_data_offset: u32,
     /// Prepared filter parameters used to select and size passes.
     pub(crate) gpu_filter: GpuFilterData,
+    /// PATCH(diaryx): what of a material of glass is seen, if that is what the filter is.
+    pub(crate) seen: Option<Seen>,
+}
+
+/// PATCH(diaryx): the part of a filtered region that glass is seen in, within the region. The rest
+/// is there to be blurred.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Seen {
+    pub(crate) rect: RectU16,
+    /// How far outside it the glass reads the backdrop as it was before it was blurred.
+    pub(crate) reach: u16,
 }
 
 /// A scheduled non-default blend between a parent and child layer.
@@ -574,6 +621,7 @@ mod tests {
             ),
             filter_data_offset,
             gpu_filter: GpuFilterData::zeroed(),
+            seen: None,
         }
     }
 

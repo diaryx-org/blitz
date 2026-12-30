@@ -54,6 +54,25 @@ fn downscale(
     return (s00 + s01 + s10 + s11) * 0.25;
 }
 
+// PATCH(diaryx): downscale both axes by 4x: the mean of the 4x4 texels, two by two with native
+// bilinear sampling. It is centered as two `downscale` passes are.
+fn quarter(
+    source_texture: texture_2d<f32>,
+    linear_sampler: sampler,
+    position: vec4<f32>,
+    source_origin: vec2<u32>,
+    dest_origin: vec2<u32>,
+) -> vec4<f32> {
+    let first = vec2<f32>(source_origin + (vec2<u32>(position.xy) - dest_origin) * 4u);
+    let size = vec2<f32>(textureDimensions(source_texture));
+    let near = (first + 1.0) / size;
+    let far = (first + 3.0) / size;
+    return (textureSampleLevel(source_texture, linear_sampler, near, 0.0)
+        + textureSampleLevel(source_texture, linear_sampler, vec2<f32>(far.x, near.y), 0.0)
+        + textureSampleLevel(source_texture, linear_sampler, vec2<f32>(near.x, far.y), 0.0)
+        + textureSampleLevel(source_texture, linear_sampler, far, 0.0)) * 0.25;
+}
+
 // Upscale the given axes by 2x, see the CPU implementation for the phase alignment.
 // An axis that is not upscaled samples its own texel.
 fn upscale(
