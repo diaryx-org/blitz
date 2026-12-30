@@ -24,9 +24,14 @@ mod adapter;
 mod command;
 mod conv;
 mod device;
+#[cfg(target_os = "ios")]
+mod drawables;
 mod library_from_metallib;
 mod surface;
 mod time;
+
+#[cfg(target_os = "ios")]
+pub use drawables::{drawable_free, frame_times, on_drawable_shown, Times};
 
 use alloc::{
     string::{String, ToString as _},
@@ -739,7 +744,25 @@ impl crate::Queue for Queue {
 
             let extra_command_buffer = {
                 let fence_sync = Arc::clone(&signal_fence.sync);
-                let block = block2::RcBlock::new(move |_cmd_buf| {
+                // leaf patch: how long the GPU is at a frame (`drawables.rs`).
+                #[cfg(target_os = "ios")]
+                let first = command_buffers
+                    .first()
+                    .filter(|_| !_surface_textures.is_empty())
+                    .map(|cmd_buf| cmd_buf.raw.clone());
+                let block = block2::RcBlock::new(move |_cmd_buf: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                    #[cfg(target_os = "ios")]
+                    if let Some(first) = &first {
+                        // SAFETY: the command buffer that has completed, given to its handler,
+                        // and two properties that are `CFTimeInterval`, a double.
+                        let (start, end): (f64, f64) = unsafe {
+                            (
+                                objc2::msg_send![&**first, GPUStartTime],
+                                objc2::msg_send![_cmd_buf.as_ref(), GPUEndTime],
+                            )
+                        };
+                        drawables::drawn(end - start);
+                    }
                     *fence_sync.0.lock() = signal_value;
                     fence_sync.1.notify_all();
                 });

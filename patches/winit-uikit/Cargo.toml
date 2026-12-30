@@ -116,6 +116,16 @@ features = [
 ]
 default-features = false
 
+# leaf patch: the display's ticks, which windows are drawn on (`frames.rs`).
+[target.'cfg(target_vendor = "apple")'.dependencies.objc2-quartz-core]
+version = "0.3.2"
+features = [
+    "std",
+    "CADisplayLink",
+    "CAFrameRateRange",
+]
+default-features = false
+
 [target.'cfg(target_vendor = "apple")'.dependencies.objc2-ui-kit]
 version = "0.3.2"
 features = [

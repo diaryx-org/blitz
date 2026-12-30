@@ -24,6 +24,7 @@ use winit_core::event::{
 use winit_core::keyboard::{Key, KeyCode, KeyLocation, NamedKey, NativeKeyCode, PhysicalKey};
 
 use super::app_state::{self, EventWrapper};
+use super::frames::Frames;
 use super::text_input::{self, Floating};
 use super::window::WinitUIWindow;
 
@@ -40,6 +41,9 @@ pub struct WinitViewState {
 
     primary_finger: Cell<Option<FingerId>>,
     fingers: Cell<u8>,
+
+    // leaf patch: when the view is drawn (`frames.rs`).
+    frames: Frames,
 }
 
 define_class!(
@@ -50,17 +54,11 @@ define_class!(
 
     /// This documentation attribute makes rustfmt work for some reason?
     impl WinitView {
+        // leaf patch: draws nothing, as the window is drawn on the display's ticks (`frames.rs`).
+        // It is here because UIKit gives a view without one a content scale of 1, and with it the
+        // screen's.
         #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, rect: CGRect) {
-            let _entered = debug_span!("drawRect:").entered();
-            let mtm = MainThreadMarker::new().unwrap();
-            let window = self.window().unwrap();
-            app_state::handle_nonuser_event(mtm, EventWrapper::Window {
-                window_id: window.id(),
-                event: WindowEvent::RedrawRequested,
-            });
-            let _: () = unsafe { msg_send![super(self), drawRect: rect] };
-        }
+        fn draw_rect(&self, _rect: CGRect) {}
 
         #[unsafe(method(layoutSubviews))]
         fn layout_subviews(&self) {
@@ -134,7 +132,7 @@ define_class!(
             let _entered = debug_span!("safeAreaInsetsDidChange").entered();
             debug!("safeAreaInsetsDidChange was called, requesting redraw");
             // When the safe area changes we want to make sure to emit a redraw event
-            self.setNeedsDisplay();
+            self.ask_redraw();
         }
 
         #[unsafe(method(touchesBegan:withEvent:))]
@@ -606,6 +604,8 @@ impl WinitView {
 
             primary_finger: Cell::new(None),
             fingers: Cell::new(0),
+
+            frames: Frames::default(),
         });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
 
@@ -619,6 +619,16 @@ impl WinitView {
         text_input::adopt(&this);
 
         this
+    }
+
+    /// leaf patch: have the view drawn on the display's next tick (`frames.rs`).
+    pub(crate) fn ask_redraw(&self) {
+        self.ivars().frames.ask(self);
+    }
+
+    /// leaf patch: when the view is drawn, for `frames.rs`.
+    pub(crate) fn frames(&self) -> &Frames {
+        &self.ivars().frames
     }
 
     /// leaf patch: the window, for `text_input.rs`.
@@ -724,6 +734,7 @@ impl WinitView {
         let window = self.window().unwrap();
         let mut touch_events = Vec::new();
         for touch in touches {
+            super::frames::touched(touch.timestamp());
             let logical_location = touch.locationInView(None);
             let touch_type = touch.r#type();
             let force = if available!(ios = 9.0, tvos = 9.0, visionos = 1.0) {

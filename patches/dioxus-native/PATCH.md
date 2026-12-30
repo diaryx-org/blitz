@@ -67,6 +67,11 @@ marked `PATCH(diaryx)`. It needs this fork's blitz-paint; the published
 not through this feature (flower's `vello-gpu`) turns blitz-paint's on
 itself.
 
+## A frame that would wait for the screen, on iOS
+
+With `vello-gpu`, launch gives winit-uikit wgpu-hal's word on whether the
+screen has room for a frame (`src/lib.rs`; `../winit-uikit/PATCH.md`).
+
 ## When it goes
 
 When dioxus-native can open a window from a running app (upstream

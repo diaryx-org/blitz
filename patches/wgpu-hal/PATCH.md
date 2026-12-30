@@ -91,3 +91,14 @@ Not sent. The change is wgpu's to take: counting drawables in flight instead
 of refusing every occluded frame. Other projects have patched the same
 refusal. When wgpu stops refusing frames that would not wait, and the wgpu
 anyrender_vello takes has that change, this change goes.
+
+## Whether a frame would wait, on iOS (`src/metal/drawables.rs`)
+
+`metal::drawable_free` says whether a frame drawn now would get its drawable
+at once: fewer than two of the layer's three acquired and not yet on the
+screen, told by a presented handler on each. Asked to presume that one due on
+the screen is there, it allows one more. One that never says it was shown
+is given up on after half a second. winit-uikit asks it before each frame
+(`../winit-uikit/PATCH.md`), so that the main thread does not wait in
+`nextDrawable`; `metal::on_drawable_shown` tells it when to ask again. `metal::frame_times` has how long the last frames were on the GPU,
+in reaching the screen and in being told of, and what `nextDrawable` took. The count is the process's, as an iOS app has one surface.

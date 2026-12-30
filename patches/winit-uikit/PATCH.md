@@ -1,6 +1,7 @@
 # winit-uikit 0.31.0-beta.4, patched
 
-Two patches: the UIScene lifecycle, below, and text input, after it.
+Three patches: the UIScene lifecycle, below, text input, after it, and when a
+window is drawn, last.
 
 The crate dioxus-native pins, kept here, in diaryx-org's Blitz fork, beside
 the Blitz it is built with. It came from diaryx-org/leaf's
@@ -106,3 +107,55 @@ the Android patch's (`../winit-android`) on iOS; upstream would want the
 view to answer from `ImeRequestData::surrounding_text` and report
 `Ime` events instead, with a way to report a selection winit does not yet
 have.
+
+# When a window is drawn
+
+## What was wrong
+
+`request_redraw` was `setNeedsDisplay`, and the frame was drawn in
+`drawRect:`, which UIKit calls as it commits a screen update. A renderer
+waits there for a drawable (`-[CAMetalLayer nextDrawable]`) with the commit
+held open, on the thread that hears touches. Hang reports off an iPhone 15
+Pro (iOS 27.3.1) have the app deaf for 1.3 and 9.2 seconds, for as long as a
+finger went on moving, with hundreds of touches waiting: every sample of the
+main thread is under one commit's `drawRect:`, three in four of them in
+`nextDrawable`. Leaving a redraw asked for in a draw to the main queue's next
+turn did not cure it.
+
+## What the patch does
+
+A redraw is a flag, and a `CADisplayLink` delivers `RedrawRequested` for it
+(`src/frames.rs`): at most once a refresh, from the run loop, outside any
+commit. The link asks for 120 Hz, which an iPhone gives an app whose
+Info.plist has `CADisableMinimumFrameDurationOnPhone`, and pauses after 30
+ticks with nothing to draw. The view's `drawRect:` draws nothing; it stays
+because UIKit gives a view without one a content scale of 1.
+
+`frames::set_ready` takes a renderer's word on whether the screen has room
+for a frame; a tick it says no on is passed over. The frame is drawn as soon
+as `frames::room` says a buffer has reached the screen: left for the next
+tick, an iPhone lost about one frame in five. dioxus-native ties both to
+wgpu-hal's `drawable_free` and `on_drawable_shown` (`../wgpu-hal/PATCH.md`).
+Above 60 frames a second the renderer is told to presume that a frame due on
+the screen is there, as word of it comes too late to keep the rate; at worst
+the draw then waits a part of a refresh for its buffer.
+
+A window is drawn at 120 frames a second, or 80, or 60 (`RATES`), which a
+120 Hz screen shows evenly: frames that miss a rate come bunched, 8 ms apart
+and then 25, and a fling is seen to jerk. The next lower rate is taken when 5
+of 24 ticks had nothing drawn before the next. The first 24 ticks of a motion
+are not counted, as the GPU is slow until then. The higher rate is tried again
+after a second, and after twice as long each time it soon fails, up to a
+minute. In Low Power Mode, or with the phone hot, it is 60; 120 is tried anew
+once that is over.
+
+For a log: `frames::pace` says how frames have followed one another,
+`passed_over` how many ticks went by undrawn, `before` what the frame being
+drawn waited for, and `on_gave_up` has a rate given up told of.
+
+A frame drawn for a new size is a tick behind the layout that asked for it,
+where before it was in the same commit.
+
+## Upstream
+
+Not prepared. winit's own answer to rust-windowing/winit#3406 is open.

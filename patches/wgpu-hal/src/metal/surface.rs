@@ -387,6 +387,8 @@ impl crate::Surface for super::Surface {
             }
         }
 
+        #[cfg(target_os = "ios")]
+        let asked = std::time::Instant::now();
         let (drawable, texture) = match autoreleasepool(|_| {
             render_layer
                 .nextDrawable()
@@ -395,6 +397,13 @@ impl crate::Surface for super::Surface {
             Some(pair) => pair,
             None => return Err(crate::SurfaceError::Timeout),
         };
+
+        // leaf patch: what `drawable_free` answers from.
+        #[cfg(target_os = "ios")]
+        {
+            super::drawables::waited(asked);
+            super::drawables::acquired(&drawable);
+        }
 
         // leaf patch: count the drawable until it is presented. One whose
         // handler never runs stays counted, which only makes an occluded

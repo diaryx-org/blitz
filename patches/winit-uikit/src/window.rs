@@ -164,7 +164,7 @@ impl Inner {
             // https://developer.apple.com/documentation/uikit/uiview/1622437-setneedsdisplay?language=objc
             app_state::queue_gl_or_metal_redraw(mtm, self.window.clone());
         } else {
-            self.view.setNeedsDisplay();
+            self.view.ask_redraw();
         }
     }
 

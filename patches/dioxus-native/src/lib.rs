@@ -72,6 +72,9 @@ pub use winit;
 pub use winit::dpi::{LogicalSize, PhysicalSize};
 pub use winit::window::WindowAttributes;
 
+/// PATCH(diaryx): how long the last frames took the GPU, and to reach the screen.
+#[cfg(all(target_os = "ios", feature = "vello-gpu"))]
+pub use anyrender_vello_gpu::wgpu::hal::metal::frame_times;
 use blitz_shell::{BlitzShellEvent, BlitzShellProxy, WindowConfig, create_default_event_loop};
 use dioxus_vdom::{ComponentFunction, Element, VirtualDom, consume_context, use_hook};
 use std::any::Any;
@@ -151,6 +154,14 @@ pub fn launch_cfg_with_props<P: Clone + 'static, M: 'static>(
     if let Some(window_attributes) = window_attributes {
         config.window_attributes = window_attributes;
     }
+    // PATCH(diaryx): a frame that would wait for the screen is left until it has room.
+    #[cfg(all(target_os = "ios", feature = "vello-gpu"))]
+    {
+        use anyrender_vello_gpu::wgpu::hal::metal;
+        winit_uikit::frames::set_ready(metal::drawable_free);
+        metal::on_drawable_shown(winit_uikit::frames::room);
+    }
+
     let event_loop = create_default_event_loop();
     let winit_proxy = event_loop.create_proxy();
     let (proxy, event_queue) = BlitzShellProxy::new(winit_proxy);
