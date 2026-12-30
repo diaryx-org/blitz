@@ -174,6 +174,15 @@ for it; so does every other platform.
 It goes when the compositors in use have `wp_fifo_v1` and commit timing,
 with which Mesa's FIFO no longer waits on a window not shown.
 
+## A window on iOS is opaque
+
+Asked for `Auto`, wgpu picks an alpha mode by what the surface offers, and on
+iOS that made a layer that may be seen through. The system then blends the
+whole screen anew for every frame. An iPhone 15 Pro took 28 ms to show one,
+and could not keep to 120 a second; opaque, as `Auto` now means on iOS
+(`PATCH(diaryx)` in the window renderer), it takes 16 and does. Nothing is
+behind an iOS window to be seen.
+
 ## What it does not do
 
 The atlas grows to 128 pages of 1024 × 1024; a bitmap glyph that finds none

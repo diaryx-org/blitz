@@ -235,6 +235,11 @@ impl WindowRenderer for VelloGpuWindowRenderer {
         let extra_features = self.wgpu_context.extra_features();
         let override_limits = self.wgpu_context.override_limits();
         let mut composite_alpha_mode = match self.config.composite_alpha_mode {
+            // PATCH(diaryx): nothing is behind a window on iOS, and one that says it may be seen
+            // through, as what is picked below does, is blended whole by the system each frame.
+            #[cfg(target_os = "ios")]
+            anyrender::CompositeAlphaMode::Auto => CompositeAlphaMode::Opaque,
+            #[cfg(not(target_os = "ios"))]
             anyrender::CompositeAlphaMode::Auto => CompositeAlphaMode::Auto,
             anyrender::CompositeAlphaMode::Opaque => CompositeAlphaMode::Opaque,
             anyrender::CompositeAlphaMode::Transparent => {
